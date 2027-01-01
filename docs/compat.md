@@ -1,8 +1,6 @@
 # Compatibility with bskyban (Go)
 
-**Baseline:** `../bskyban` commit `738e5e6` ("Fix staticcheck ST1023 in follows test"), built from
-`git archive` of that commit. The working tree had an uncommitted change to `internal/tui/ui.go`
-(textarea composer, `R` hint); it is TUI-only and not part of the Phase 0-1 baseline.
+**Baseline:** `../bskyban` commit `c2f2881` (`origin/main`), built from `git archive` of that commit.
 
 ## Contract
 Preserved: environment variables (`BSKY_HANDLE`, `BSKY_APP_PASSWORD`, `BSKY_PDS`, `BSKYBAN_STATE`,
@@ -42,6 +40,7 @@ python3 scripts/compat.py diff    --go-bin ./bskyban --bin target/debug/rsbsky  
 | 2 Feed TUI (Following), `themes`, refresh, audit writer | done; see "Phase 2 notes" |
 | 3 Post detail view, link picker, image/link openers | done; see "Phase 3 notes" |
 | 4 State writing, audit reading, moderation actions | done; see "Phase 4 notes" |
+| 5 Reposts tab, review TUI, locked state saves, caching & parity | done; see "Phase 5 notes" |
 
 ## Phase 2 notes
 Implemented: `rsbsky` / `rsbsky feed` Following view (list with up to 3 text lines, quote, repost/reply tags,
@@ -53,8 +52,7 @@ background refresh (`--refresh`, up to 4 pages, overlap/gap logic, hold with `(+
   the link cells wrapped in OSC 8 every frame and re-prints cells that stopped being links as plain text.
   Off when `TERM` is `dumb` or `linux`.
 - **No terminal queries:** startup never sends `ESC[6n`; a terminal that does not answer cannot stall it.
-- **Differences from Go:** the feed has no Reposts tab yet (Phase 5) so the title row shows only `Following`;
-  the hint bar lists only keys that work today; adaptive colours guess the background from `COLORFGBG`
+- **Differences from Go:** the hint bar lists only keys that work today; adaptive colours guess the background from `COLORFGBG`
   (default dark) instead of asking the terminal; a failed manual `R` clears the "checking…" status;
   without a terminal `feed` exits 1 after login with its own wording (Go: "could not open a new TTY").
 - **Checks:** unit tests (state machine, layout snapshots, link bytes), wiremock tests for the check loop,
@@ -64,10 +62,10 @@ background refresh (`--refresh`, up to 4 pages, overlap/gap logic, hold with `(+
 
 ## Phase 3 notes
 `→` opens the detail view for the selected post (profile panel left, post panel right; stacked below 96 columns),
-`← →` / `↑ ↓` step through posts, `PgUp PgDn` scroll the post panel, `Esc`/`Backspace` return. The profile panel
+`← →` step through posts, `↑ ↓` / `PgUp PgDn` scroll the post panel, `Esc`/`Backspace` return. The profile panel
 shows account age, joined date, avatar, posts, followers, following, posts/day, follower ratio and "follows you"; the
-post panel shows reply context, text, attachments, link card, quote, image links, engagement counts and the author's
-five most recent posts (`getAuthorFeed`, `posts_with_replies`). `Enter`/`o` opens the link picker (post, card, URLs in
+post panel shows reply context, text, attachments, link card, quote, image links, engagement counts and up to 25 of the author's
+most recent posts (`getAuthorFeed`, `posts_with_replies`). `Enter`/`o` opens the link picker (post, card, URLs in
 the text, quoted post, mentions, author profile) and `i` opens every image; both launch `$BROWSER` (first of its
 colon-separated commands, `%s` = URL) or `open` / `xdg-open`, with the launcher's stdio detached from the TUI.
 
@@ -89,7 +87,7 @@ written "just now" are normalised) and file modes (0700 directories, 0600 files)
 (tmp + rename) and rolled back in memory when the save fails; unknown fields and `null` entries survive a rewrite.
 
 **Feed keys:** `b` block (asks again when you follow them), `f` follow, `k` keep, `u` unfollow (asks again), `U` undo,
-`F` browse who the author follows (`Enter`/`o` opens a profile, `q`/`Esc` closes, `R` retries). Decisions are audited as
+`F` browse who the author follows (upgraded to a two-panel layout in Phase 5; `Enter`/`o` opens a profile, `q`/`Esc` closes, `R` retries). Decisions are audited as
 `source: tui:following` with `via` (who reposted the author) and a profile snapshot (counts only if the full profile
 had loaded); overriding a block/follow audits the lifting `unblock`/`unfollow` first.
 
@@ -100,7 +98,7 @@ while an action is running waits for it, saves and audits, then exits; a failed 
 error. Undo restores the previous decision *and* its remote relationship; restoring a lifted block/follow creates a
 new record, and the earlier history entry is updated so a later undo deletes the replacement.
 
-**Verification:** `scripts/compat.py` (172+ cases against Go), unit tests for every key path including failure
+**Verification:** `scripts/compat.py` (180+ cases against Go), unit tests for every key path including failure
 injection, wiremock tests of the remote half (`tests/actions.rs`), tmux checks (decisions, confirmation, failure,
 read-only state directory with `r` recovery, quit during a slow action), and `scripts/roundtrip.py --go-bin G --bin R`
 (sequential Go->Rust->Go writes over shared files; needs the Go binary, so it is not part of `cargo test`).
@@ -109,7 +107,17 @@ read-only state directory with `r` recovery, quit during a slow action), and `sc
 OS error wording in save failures differs ("Is a directory (os error 21)"); `log --since` takes `humantime`
 durations plus the `Nd` day form (no fractional hours).
 
+## Phase 5 notes
+- **Multi-tab `feed` (`Following` + `Reposts`):** `rsbsky` / `rsbsky feed [--pages N] [--backlog] [--refresh D] [--fancy] [--theme T]` opens with a shared page-1 startup fetch (`limit=100`, matching Go `4e32a71`), displays `bskyban   Following (+N new)   Reposts (N)` with the active tab underlined and inactive tab dim, switches tabs with `Tab`, and merges newly reposted authors during background refreshes without moving the Reposts cursor. Decisions on the Reposts tab support `b`/`f`/`k`/`s`/`u`/`U`, auto-advance to the next candidate, audit as `source: tui:reposts` with `via` listing every reposter, and keep undo history scoped to the active tab.
+- **`review` TUI:** `rsbsky review [--since N] [--backlog] [--theme T]` opens the single-tab `bskyban review` view walking through new followers (`h`/`l`/`←`/`→`/`Home`/`End` navigate, `↑`/`↓`/`PgUp`/`PgDn` scroll, `b`/`f`/`k`/`s`/`u`/`U` decide with `source: tui:review`, `F` browses who they follow, `q`/`Ctrl+C` quit, and read-only state directories keep pending saves retryable with `r`).
+- **Two-panel `F` follows browser:** shows `bskyban   Accounts followed by @handle` (+ `[pct%]`), profile panel left (`N of M[+]`), recent posts right, `←`/`→`/`h`/`l`/`Home`/`End` navigation (auto-loading the next page when near the end), `↑`/`↓`/`PgUp`/`PgDn` scrolling, `R` retry (follows pages, prefetched profiles/posts, and failed TTL refreshes), `Enter`/`o` open profile, and `q`/`Esc`/`Backspace` close.
+- **Locked state writes (`src/store/state.rs`):** `set`, `put`, `delete`, and `put_missing` acquire an exclusive OS lock on `<state_path>.lock` (`0600`), reload `state.json`, write a unique temp file (`.<name>-<pid>-<seq>`, `0600`), and rename into place; `delete` skips writing when the DID is absent, `baseline` uses `put_missing` (does not overwrite concurrent decisions; stdout/audit count reports newly inserted entries), and a malformed `state.json` fails mutations without overwriting the file (matching Go `2b32f1e` and `d7198d8`).
+- **Request IDs, 5-minute TTL cache & wrap cache:** per-DID `profile_req_ids`/`posts_req_ids` drop stale responses; `profile_at`/`posts_at` refresh loaded entries after 5 minutes without clearing what is on screen; `post_clips` caches wrapped post lines per rendered field and width and clears on width change.
+- **Selected-row contrast:** `dark`, `light`, and `auto` use paired ANSI-256 `sel_fg`/`sel_bg` colors; `dracula` and `catppuccin` apply heading foreground on handles and `· written` tags for readability.
+- **Intentional differences/improvements vs Go `c2f2881`:** `render_post_cached` refreshes relative post age headers on cache hits so ages never freeze in long sessions; `apply_act` invalidates in-flight profile TTL refreshes so pre-action viewer state cannot overwrite a completed action; follows-browser `R` retries failed background TTL refreshes immediately instead of waiting 5 minutes.
+- **Verification:** `scripts/compat.py` (`182 passed, 0 failed, 1 deferred`, including the Phase 6 CLI cases merged in #29; live `diff` vs `bskyban` `c2f2881` passed `176/176` prior to #29), `scripts/roundtrip.py` (including `state.json.lock` mode `0600`), and `scripts/tui_check.py` (multi-tab Reposts + refresh merge, `review` `b`/`f`/`k`/`s`/`u`/`U`, read-only `r` recovery, and Go `log` read-back of `tui:reposts` and `tui:review`).
+
 ## Temporary stubs (exit 1, `error: <cmd>: not yet implemented in rsbsky (planned: phase N)`)
 Credentials, state loading and login run first, as in Go, so these fail after a successful login.
-`review` (5), `posts` incl. `--list/--json` (6), `post|delete-post|like|unlike` (6). The Reposts tab (5) and
-reply / like / compose / delete keys (6) are not bound yet. Deferred matrix case: `themes_preview_tty`.
+Interactive `posts` TUI (6; `posts --list/--json` and headless `post|delete-post|like|unlike` are implemented).
+Reply / share / like / compose / delete TUI keys (6) are not bound yet. Deferred matrix case: `themes_preview_tty`.

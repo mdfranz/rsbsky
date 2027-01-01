@@ -9,8 +9,8 @@ rsbsky is one binary plus a library crate. `src/main.rs` is four lines; everythi
 ```mermaid
 graph TD
     subgraph "Front ends"
-        TUI[src/tui: feed view\nstate machine + renderer + runtime]
-        CMD[src/commands.rs: list, show, block,\nfollow, keep, baseline, log]
+        TUI[src/tui: feed & review views\nstate machine + renderer + runtime]
+        CMD[src/commands.rs: list, show, block, follow,\nkeep, baseline, log, posts --list/--json,\npost, delete-post, like, unlike]
         FEED[src/cli.rs: feed --list]
     end
 
@@ -45,11 +45,11 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 | Module | Responsibility |
 |--------|----------------|
 | `cli` | clap definitions, environment resolution, dispatch order, exit codes, `feed --list` and `format_post` |
-| `commands` | The headless subcommands: `log`, `list`, `baseline`, `show`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
+| `commands` | The headless subcommands: `log`, `list`, `baseline`, `show`, `posts --list/--json`, `post / delete-post / like / unlike`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
 | `app` | `App` (client + state + audit): `is_new`, `feed_candidates`, `followers`, and `create_for` / `delete_for` / `viewer_uri` mapping a decision to a block or follow record |
 | `bsky` | `Client` (XRPC), and the data model: `Profile`, `Post`, `FeedItem`, `Repost` in `profile.rs`, `post.rs`, `feed.rs`; record writes in `records.rs` |
-| `store` | `State` (`state.json`, atomic writes, rollback) and `Audit` (`audit.jsonl` writer and reader), plus the default file locations |
-| `tui` | `feed.rs` (the pure state machine), `render.rs` (drawing), `detail.rs` (detail-view lines), `actions.rs` (decisions), `picker.rs` (link picker, browser launch), `links.rs` (OSC 8), `runtime.rs` (event loop, terminal guard), `theme.rs` |
+| `store` | `State` (`state.json`, file-locked atomic writes via `<state_path>.lock`, reload-before-mutate, `put_missing`, rollback) and `Audit` (`audit.jsonl` writer and reader), plus the default file locations |
+| `tui` | `feed.rs` (the pure multi-tab state machine for `feed` and `review`), `render.rs` (drawing), `detail.rs` (two-panel profile/post/candidate lines & wrap cache), `actions.rs` (decisions & profile invalidation), `picker.rs` (link picker, browser launch), `links.rs` (OSC 8), `runtime.rs` (event loop, shared startup page-1 fetch, terminal guard), `theme.rs` |
 | `termtext` | Making untrusted text safe for a terminal: sanitizing, URL detection, link-preserving wrapping, width truncation, `human_age` |
 
 ## Components
@@ -61,7 +61,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 1. `log` and `themes` run immediately and **need no login**.
 2. For `feed`, `posts` and `review` the theme is validated *before* credentials are read, so an unknown `--theme` or `BSKYBAN_THEME` exits 2 without a password or the network. Printed lists (`feed --list`, `posts --list/--json`) deliberately ignore `BSKYBAN_THEME`.
 3. `BSKY_HANDLE` / `BSKY_APP_PASSWORD` are read, the state and audit paths resolved, `state.json` loaded, and `Client::login` creates a session.
-4. The command runs: `feed --list` prints, `feed` starts the TUI, the rest go through `commands::Ctx`. Commands that are not ported yet fail with `not yet implemented ... (planned: phase N)`.
+4. The command runs: `feed --list` and `posts --list/--json` print, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, and the rest (`log`, `list`, `baseline`, `show`, `block/unblock/follow/unfollow/keep`, `post/delete-post/like/unlike`) go through `commands::Ctx`. Commands that are not ported yet (the interactive `posts` TUI) fail with `not yet implemented ... (planned: phase N)`.
 
 Exit codes: `0` ok, `1` failure, `2` usage. clap handles flag and subcommand errors; `CliError::{Usage, Failure, Plain}` carries the rest. Option validation that Go did after login (a missing identifier) happens before it here, which is a documented difference.
 
@@ -69,15 +69,15 @@ Exit codes: `0` ok, `1` failure, `2` usage. clap handles flag and subcommand err
 
 A hand-written client with no SDK. `Client::send` builds `<pds>/xrpc/<nsid>?<sorted query>`, attaches `Authorization: Bearer <accessJwt>`, and turns any non-200 response into `nsid: message (error)` (or `nsid: HTTP 503` when there is no error body), sanitizing both strings. There is a 30 second timeout. `login` uses `com.atproto.server.createSession` and keeps only the token, DID and handle; there is no refresh.
 
-- **Reads:** `getTimeline`, `getProfile`, `getProfiles` (batches of 25), `getFollowers`, `getFollows`, `getAuthorFeed` (`posts_with_replies`).
-- **Writes:** `createRecord` / `deleteRecord` in your repo: `block`, `follow` create `app.bsky.graph.block|follow` records and return the URI; `unblock`, `unfollow` delete by the URI's last segment.
+- **Reads:** `getTimeline`, `getProfile`, `getProfiles` (batches of 25), `getFollowers`, `getFollows`, `getAuthorFeed` (`posts_with_replies`), `getPost`, `getOwnPosts`.
+- **Writes:** `createRecord` / `deleteRecord` in your repo: `block`, `follow`, `post`, `repost`, `like` create `app.bsky.graph.block|follow` or `app.bsky.feed.post|repost|like` records and return the URI; `unblock`, `unfollow`, `delete-post`, `unlike` delete by the URI's last segment.
 - **Parsing:** every response struct is `#[serde(default)]` with an `nz` helper so `null` equals missing. `FeedEntry::item` builds a `FeedItem`; `describe_embed`, `embed_link` and `view_context` extract images, video, link cards and quoted posts; `expand_links` replaces truncated link text with the real URL using the facet byte offsets.
 - **Sanitizing:** `Profile` strings and API error messages pass through `termtext::sanitize`; post text is kept raw (as in Go) and sanitized at display and in `feed --list` lines.
 
 ### 3. Local storage (`src/store`)
 
 - **State** is `BTreeMap<did, Entry{handle, decision, at}>`; `decision` is `blocked`, `kept`, `followed` or `skipped`. Loading accepts what Go accepts (`null` entries and fields, missing `at`, unknown keys) and rejects what Go rejects (arrays, malformed JSON). `set`, `put`, `delete` and `put_missing` take an exclusive lock on `<state_path>.lock` (0600, creating the directory 0700), reload `state.json`, write a unique temp file (0600) and rename it into place, and **leave in-memory state unchanged if locking, loading or writing fails**. Timestamps are written with Go's `RFC3339Nano` shape and existing entries keep their original value and offset when the file is rewritten.
-- **Audit** is append-only JSON Lines (`AuditEvent`, `Snapshot`): `ts` (UTC, seconds), `action`, `did`, `handle`, `source` (`cli`, `tui:following`), `via`, `record`, `prev`, `detail`, `dryRun`, `ok`, `error`, and a profile snapshot whose counts are present only when the full profile was loaded. `read_audit` tolerates blank and `null` lines and reports `path line N: ...` for bad ones. `rsbsky log` reads it without logging in.
+- **Audit** is append-only JSON Lines (`AuditEvent`, `Snapshot`): `ts` (UTC, seconds), `action`, `did`, `handle`, `source` (`cli`, `tui:following`, `tui:reposts`, `tui:review`), `via`, `record`, `prev`, `detail`, `dryRun`, `ok`, `error`, and a profile snapshot whose counts are present only when the full profile was loaded. `read_audit` tolerates blank and `null` lines and reports `path line N: ...` for bad ones. `rsbsky log` reads it without logging in.
 
 Both default to `~/.local/state/bskyban/` (or `$XDG_STATE_HOME/bskyban` if absolute) and can be set with `BSKYBAN_STATE` / `BSKYBAN_AUDIT`.
 
@@ -108,7 +108,7 @@ sequenceDiagram
 
 A failed audit write is a stderr warning and never hides the action's result. `App::feed_candidates` builds the repost-author list for `feed --list`: the original author of each repost in `--pages` pages of 100 timeline items, minus yourself, people you follow or block, and anyone with a decision (skipped ones return with `--backlog`), first appearance first, with every reposter collected.
 
-### 5. The feed TUI (`src/tui`)
+### 5. The feed and review TUI (`src/tui`)
 
 The UI is split so the logic can be tested without a terminal:
 
@@ -124,8 +124,8 @@ graph LR
     L --> T[terminal]
 ```
 
-- **`FeedApp` (`feed.rs`)** owns all UI state (items, cursor, scroll, pending posts, profiles, picker, follows browser, history, `State`) and has two entry points, `on_key(KeyEvent, Now)` and `on_msg(Msg, Now)`, each returning `Vec<Effect>`. It does no network I/O and reads no clock (`Now` is injected); its only side effect is the `state.json` write that decisions need. Results carry request ids, so stale or repeated answers are ignored and requests cannot overlap.
-- **Effects** (`LoadPage`, `Check`, `FetchProfile`, `Act`, `LoadFollows`, `Open`, `Audit`, `ScheduleAnim`, `Quit`) are performed by `runtime.rs`, which spawns tokio tasks that send a `Msg` back. On quit every outstanding task is aborted, so a slow request never delays exit, except while an action is running (see Resilience).
+- **`FeedApp` (`feed.rs`)** owns all UI state (tabs `Following`/`Candidates`, candidate queue and repost contexts, items, cursor, scroll, pending posts, profiles/posts with per-DID request IDs and 5-minute TTL timestamps, `post_clips` wrap cache, picker, two-panel follows browser, tab-scoped history, `State`) and has two entry points, `on_key(KeyEvent, Now)` and `on_msg(Msg, Now)`, each returning `Vec<Effect>`. It does no network I/O and reads no clock (`Now` is injected); its only side effect is the locked `state.json` write that decisions need. Results carry request ids, so stale or repeated answers are ignored and requests cannot overlap.
+- **Effects** (`LoadCandidates`, `LoadPage`, `Check`, `FetchProfile`, `Act`, `LoadFollows`, `Open`, `Audit`, `ScheduleAnim`, `Quit`) are performed by `runtime.rs`, which spawns tokio tasks that send a `Msg` back. In `feed` mode, `runtime.rs` shares the first `limit=100` timeline fetch between `Following` and the `Reposts` candidate scan via a `tokio::sync::OnceCell` (caching only `Ok` results). On quit every outstanding task is aborted, so a slow request never delays exit, except while an action is running (see Resilience).
 - **`render.rs`** draws into a ratatui `Buffer`: title row, list or two-panel detail, and a footer pinned to the bottom with the error, status and wrapped key hints. It returns the hyperlinks as `LinkRegion`s instead of putting escape codes in cells.
 - **`links.rs`** is the OSC 8 strategy. ratatui measures each cell's symbol with `unicode-width`, so raw escapes in symbols corrupt its diffing. Instead, after every flushed frame a pass re-prints just the link cells, each wrapped in its own OSC 8 open/close; link cells are re-sent on **every** frame (a changed target is never stale), and cells that stopped being links are re-printed plain so the terminal drops the old link.
 - **`runtime.rs`** owns the terminal: `TerminalGuard` enters raw mode and the alternate screen and restores them on drop, a panic hook restores before the message prints, `SIGTERM`/`SIGHUP` quit cleanly, and startup never queries the terminal (a cursor-position request would hang on a terminal that does not answer).
@@ -145,9 +145,9 @@ stateDiagram-v2
 
 A check reads up to 4 pages of 50, stops at the first page that overlaps something already shown or pending, and reports a gap if it never overlapped. Identity is the post URI plus the reposter, so the same post from two reposters is two entries; results are deduplicated against both shown and pending items. A background failure shows `⚠ refresh failed` in the header and is audited once until the error changes or clears; a manual `R` failure is shown and always audited.
 
-#### Detail view
+#### Detail, Reposts, review and follows views
 
-`→` opens a two-panel view: the profile (age, joined, posts/day, follower ratio, follows-you) on the left, the post with reply context, attachments, link card, quote, image links, engagement counts and the author's five recent posts on the right (stacked below 96 columns). The profile and recent posts of the current and next author are prefetched. `termtext::wrap_linked` wraps text while keeping every fragment of a long URL linked to the whole URL.
+`→` on Following, switching to `Reposts` (`Tab`), running `rsbsky review`, or pressing `F` (follows browser) all share the two-panel layout: the profile (`N of M`, or `N of M[+]` in follows; age, joined, posts/day, follower ratio, follows-you, decision badge) on the left, and the scrollable right panel on the right (stacked below 96 columns): the post/reposted post with reply context, attachments, link card, quote, image links, engagement counts, and up to 25 recent posts (`getAuthorFeed`, `posts_with_replies`). The profile and recent posts of the current and next author are prefetched with per-DID request IDs and refreshed after 5 minutes without clearing loaded data; `post_clips` caches wrapped post bodies while keeping relative ages live on cache hits. `apply_act` invalidates the target DID's profile request ID and timestamp so an in-flight TTL refresh cannot overwrite post-action viewer state. `termtext::wrap_linked` wraps text while keeping every fragment of a long URL linked to the whole URL.
 
 #### Decisions, undo and resilience (`actions.rs`)
 
@@ -177,7 +177,7 @@ The code is instrumented with `tracing` spans: a `command` span around each run 
 
 ### 9. Themes (`src/tui/theme.rs`)
 
-`auto`, `dark`, `light`, `ansi`, `dracula`, `catppuccin`. `--theme` wins over `BSKYBAN_THEME`, which wins over `auto`; names are case-insensitive. `NO_COLOR` clears every colour but keeps bold/italic/reverse and the `▸` marker. Adaptive colours need to know if the background is dark; the Go tool asks the terminal, rsbsky reads `COLORFGBG` and defaults to dark, which avoids a terminal query. `rsbsky themes` prints a preview that matches Go's byte for byte when piped.
+`auto`, `dark`, `light`, `ansi`, `dracula`, `catppuccin`. `--theme` wins over `BSKYBAN_THEME`, which wins over `auto`; names are case-insensitive. `dark`, `light`, and `auto` pair explicit ANSI-256 `sel_fg`/`sel_bg` selection colors; `dracula` and `catppuccin` keep selected detail text readable with heading foreground. `NO_COLOR` clears every colour but keeps bold/italic/reverse and the `▸` marker. Adaptive colours need to know if the background is dark; the Go tool asks the terminal, rsbsky reads `COLORFGBG` and defaults to dark, which avoids a terminal query. `rsbsky themes` prints a preview that matches Go's byte for byte when piped.
 
 ## Data Flow
 
@@ -206,8 +206,8 @@ The code is instrumented with `tracing` spans: a `command` span around each run 
 
 - **Unit tests** in each module: the `FeedApp` state machine (navigation, load-more, refresh ordering, deduplication, gaps, stale results, audit de-duplication, detail view, picker, every decision key path with failure injection), layout snapshots in `render.rs` (list, two-panel, stacked, scrolled, picker, follows browser, footers), `links.rs` bytes, `state`/`audit` files (modes, round trips, rollback), `termtext` against Go's output.
 - **wiremock tests** (`tests/client.rs`, `tests/actions.rs`): the exact requests the client and `run_act` send, in order, and what happens when a step fails.
-- **The compatibility matrix** (`tests/compat.rs` -> `scripts/compat.py check`): about 170 cases run the binary against a scripted fake PDS and compare stdout, stderr, exit status, the request trace with bodies, the files left behind and their modes with golden outputs captured from the Go binary.
+- **The compatibility matrix** (`tests/compat.rs` -> `scripts/compat.py check`): about 180 cases run the binary against a scripted fake PDS and compare stdout, stderr, exit status, the request trace with bodies, the files left behind and their modes with golden outputs captured from the Go binary.
 - **Telemetry** (`tests/telemetry.rs` -> `scripts/telemetry_check.py`): a fake OTLP collector verifies inertness without a token, authenticated export with one, no identities in any exported byte, unchanged behaviour, and no hang or screen output when the collector is down. `make telemetry-check` also covers the `--no-default-features` build.
 - **Terminal bytes** (`tests/tui_pty.rs`): OSC 8 output, no startup queries, clean shutdown sequence, on a raw pty.
 
-Slower or tool-dependent checks are separate: `make tui-check` (tmux: restoration after quit / Ctrl+C / SIGTERM / panic / slow HTTP, resize, `NO_COLOR`, refresh, decisions, read-only state directory with `r` recovery, quitting during an action), `make compat-diff` (Go and Rust live), and `make roundtrip` (Go and Rust alternately writing the same state and audit files).
+Slower or tool-dependent checks are separate: `make tui-check` (tmux: restoration after quit / Ctrl+C / SIGTERM / panic / slow HTTP, resize, `NO_COLOR`, refresh, decisions, read-only state directory with `r` recovery, quitting during an action, two-panel `F` follows browser, multi-tab `Reposts` + refresh candidate merge, `review` `b`/`f`/`k`/`s`/`u`/`U` + read-only `r` recovery, and Go `log` read-back), `make compat-diff` (Go and Rust live), and `make roundtrip` (Go and Rust alternately writing the same state and audit files).
