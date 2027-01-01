@@ -148,7 +148,7 @@ async fn feed_pages_and_backlog_without_terminal() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
     assert!(
-        stderr.contains("error: the feed view needs a terminal"),
+        stderr.contains("error: the feed view needs a terminal (use --list for plain output)"),
         "stderr={stderr}"
     );
 }
