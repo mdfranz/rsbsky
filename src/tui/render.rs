@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::detail::PLine;
-use super::feed::{FeedApp, Now};
+use super::feed::{FeedApp, Now, TabId};
 use crate::bsky::{self, FeedItem};
 use crate::termtext::{human_age, sanitize, truncate_width, width};
 
@@ -237,11 +237,8 @@ impl FeedApp {
     }
 
     /// Posts-panel scroll position as `[34%]`, or nothing if everything fits.
-    fn scroll_pos(&self, now: Now) -> Option<Span<'static>> {
-        if !self.in_post || self.follows.is_some() {
-            return None;
-        }
-        let n = self.right_lines(now).len();
+    fn scroll_pos(&self, rl: &[PLine], now: Now) -> Option<Span<'static>> {
+        let n = rl.len();
         let av = self.right_avail(now);
         if n <= av {
             return None;
@@ -250,24 +247,55 @@ impl FeedApp {
         Some(span(format!("   [{pct}%]"), self.theme.dim_style()))
     }
 
-    fn tab_bar(&self, now: Now) -> Line<'static> {
+    fn tab_bar(&self, rl: &[PLine], now: Now) -> Line<'static> {
         let th = &self.theme;
-        let mut label = "Following".to_string();
-        let mut spans = vec![span("bskyban", th.title()), span("   ", Style::new())];
-        let mut hint = None;
-        if !self.new_posts.is_empty() {
-            label.push_str(&format!(" (+{} new)", self.new_posts.len()));
-            hint = Some(span("  R: jump to top", th.dim_style()));
+        if let Some(b) = &self.follows {
+            let mut spans = vec![
+                span("bskyban", th.title()),
+                span("   ", Style::new()),
+                span(
+                    format!("Accounts followed by @{}", sanitize(&b.actor.handle)),
+                    th.heading_style(),
+                ),
+            ];
+            spans.extend(self.scroll_pos(rl, now));
+            return Line::from(spans);
         }
-        spans.push(span(
-            label,
-            th.heading_style().add_modifier(Modifier::UNDERLINED),
-        ));
-        spans.extend(hint);
+        if self.tabs.len() == 1 {
+            let mut spans = vec![span(format!("bskyban {}", self.title), th.title())];
+            if !self.new_posts.is_empty() {
+                spans.push(span(format!(" (+{} new)", self.new_posts.len()), th.base()));
+            }
+            spans.extend(self.scroll_pos(rl, now));
+            return Line::from(spans);
+        }
+        let mut spans = vec![span("bskyban", th.title())];
+        for (i, &t) in self.tabs.iter().enumerate() {
+            spans.push(span("   ", Style::new()));
+            let label = match t {
+                TabId::Following => {
+                    let mut s = "Following".to_string();
+                    if !self.new_posts.is_empty() {
+                        s.push_str(&format!(" (+{} new)", self.new_posts.len()));
+                    }
+                    s
+                }
+                TabId::Candidates if !self.loading => {
+                    format!("{} ({})", self.cand_label, self.list.len())
+                }
+                TabId::Candidates => self.cand_label.to_string(),
+            };
+            let style = if i == self.tab {
+                th.heading_style().add_modifier(Modifier::UNDERLINED)
+            } else {
+                th.dim_style()
+            };
+            spans.push(span(label, style));
+        }
         if self.refresh_err.is_some() {
             spans.push(span("   ⚠ refresh failed", th.warn_style()));
         }
-        spans.extend(self.scroll_pos(now));
+        spans.extend(self.scroll_pos(rl, now));
         Line::from(spans)
     }
 }
@@ -278,8 +306,9 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
     let th = &app.theme;
     buf.set_style(area, th.base());
     let mut links = Vec::new();
+    let rl = app.right_lines(now);
 
-    buf.set_line(area.x, area.y, &app.tab_bar(now), area.width);
+    buf.set_line(area.x, area.y, &app.tab_bar(&rl, now), area.width);
 
     // bottom block: error, one of loading-more / status, then the hints
     let mut bottom: Vec<Line<'static>> = Vec::new();
@@ -332,7 +361,67 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
         }
     };
     if let Some(b) = &app.follows {
-        draw_follows(app, b, buf, area, content_top, content_rows);
+        if b.accounts.is_empty() {
+            if b.loading {
+                put(
+                    buf,
+                    y,
+                    &Line::from(span(format!("{} loading…", app.spinner()), th.base())),
+                );
+            } else if b.loaded {
+                put(
+                    buf,
+                    y,
+                    &Line::from(span("No accounts found.", th.dim_style())),
+                );
+            }
+        } else {
+            let mut pos = format!("{} of {}", b.selected + 1, b.accounts.len());
+            if !b.cursor.is_empty() {
+                pos.push('+');
+            }
+            draw_panels(
+                app,
+                &pos,
+                &rl,
+                buf,
+                area,
+                content_top,
+                content_rows,
+                now,
+                &mut links,
+            );
+        }
+    } else if app.active() == TabId::Candidates {
+        if app.loading {
+            put(
+                buf,
+                y,
+                &Line::from(span(format!("{} loading…", app.spinner()), th.base())),
+            );
+        } else if app.idx >= app.list.len() {
+            put(
+                buf,
+                y,
+                &Line::from(vec![
+                    span("All caught up — nothing new.", th.ok_style()),
+                    span(" (← to go back)", th.base()),
+                ]),
+            );
+        } else {
+            let pos = format!("{} of {}", app.idx + 1, app.list.len());
+            draw_panels(
+                app,
+                &pos,
+                &rl,
+                buf,
+                area,
+                content_top,
+                content_rows,
+                now,
+                &mut links,
+            );
+        }
     } else if app.follow_loading {
         let l = Line::from(span(
             format!("{} loading timeline…", app.spinner()),
@@ -346,7 +435,18 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
             &Line::from(span("Your timeline is empty.", th.dim_style())),
         );
     } else if app.in_post {
-        draw_panels(app, buf, area, content_top, content_rows, now, &mut links);
+        let pos = format!("{} of {}", app.cur + 1, app.items.len());
+        draw_panels(
+            app,
+            &pos,
+            &rl,
+            buf,
+            area,
+            content_top,
+            content_rows,
+            now,
+            &mut links,
+        );
     } else {
         let w = app.list_width();
         let mut used = 0;
@@ -392,85 +492,6 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
     links
 }
 
-/// The accounts followed by the author on screen (`F`).
-fn draw_follows(
-    app: &FeedApp,
-    b: &super::feed::FollowsBrowser,
-    buf: &mut Buffer,
-    area: Rect,
-    top: usize,
-    rows: usize,
-) {
-    let th = &app.theme;
-    let mut y = top;
-    let mut put = |buf: &mut Buffer, line: Line<'static>| {
-        if y < top + rows {
-            buf.set_line(area.x, area.y + y as u16, &line, area.width);
-        }
-        y += 1;
-    };
-    put(
-        buf,
-        Line::from(span(
-            format!("Accounts followed by @{}", b.actor.handle),
-            th.heading_style(),
-        )),
-    );
-    put(buf, Line::default());
-    if b.accounts.is_empty() {
-        if b.loading {
-            put(buf, Line::from("Loading…"));
-        } else if b.loaded {
-            put(buf, Line::from("No accounts found."));
-        }
-        return;
-    }
-    let n = if app.height == 0 {
-        20
-    } else {
-        ((app.height as usize).saturating_sub(8) / 2).max(1)
-    };
-    let start = (b.selected + 1).saturating_sub(n);
-    let end = b.accounts.len().min(start + n);
-    let room = (area.width as usize).saturating_sub(4).max(10);
-    for (i, p) in b.accounts.iter().enumerate().take(end).skip(start) {
-        let name = if p.display_name.is_empty() {
-            &p.handle
-        } else {
-            &p.display_name
-        };
-        let label = truncate_width(&sanitize(&format!("{name} (@{})", p.handle)), room);
-        let sel = i == b.selected;
-        put(
-            buf,
-            Line::from(span(
-                if sel {
-                    format!("▸ {label}")
-                } else {
-                    format!("  {label}")
-                },
-                if sel { th.sel_style() } else { Style::new() },
-            )),
-        );
-        let bio = crate::termtext::collapse_ws(&sanitize(&p.description));
-        if !bio.is_empty() {
-            let bio = truncate_width(&bio, (area.width as usize).saturating_sub(4).max(1));
-            put(
-                buf,
-                Line::from(span(
-                    format!("  {bio}"),
-                    if sel { th.sel_style() } else { th.dim_style() },
-                )),
-            );
-        }
-    }
-    if b.loading {
-        put(buf, Line::from(span("Loading more…", th.dim_style())));
-    } else if !b.cursor.is_empty() && end == b.accounts.len() {
-        put(buf, Line::from(span("↓ load more", th.dim_style())));
-    }
-}
-
 /// Draws a panel line at (x, y), clipped to `max_w` columns, and records its hyperlinks.
 fn draw_pline(
     buf: &mut Buffer,
@@ -497,9 +518,13 @@ fn draw_pline(
     }
 }
 
-/// The detail view: profile beside (or above, on narrow terminals) the scrollable post panel.
+/// The two-column layout: profile beside (or above, on narrow terminals) the scrollable
+/// right-hand panel (`rl`, from `right_lines`).
+#[allow(clippy::too_many_arguments)]
 fn draw_panels(
     app: &FeedApp,
+    pos: &str,
+    rl: &[PLine],
     buf: &mut Buffer,
     area: Rect,
     top: usize,
@@ -508,9 +533,7 @@ fn draw_panels(
     links: &mut Vec<LinkRegion>,
 ) {
     let (lw, _, stacked) = app.panel_widths();
-    let pos = format!("{} of {}", app.cur + 1, app.items.len());
-    let left = app.profile_panel(lw, &pos, now);
-    let rl = app.right_lines(now);
+    let left = app.profile_panel(lw, pos, now);
     let av = app.right_avail(now);
     let off = if av >= rl.len() {
         0
@@ -664,7 +687,7 @@ mod tests {
         let a = app_with(sample(), 70, 24);
         let (rows, links) = draw(&a);
         let expected = [
-            "bskyban   Following",
+            "bskyban   Following   Reposts",
             "",
             "▸ 1m    Alice (@alice.test)",
             "        first post",
@@ -687,7 +710,7 @@ mod tests {
             "",
             "",
             "↑ ↓ move  → post  b block  f follow  k keep  u unfollow  U undo",
-            "enter/o open link  R refresh  F following  q quit",
+            "tab switch  enter/o open link  R refresh  F following  q quit",
         ];
         for (i, want) in expected.iter().enumerate() {
             assert_eq!(rows[i], *want, "row {i}");
@@ -804,17 +827,17 @@ mod tests {
             post("n1", "x.test", "X", "new", Cd::minutes(1)),
             post("n2", "y.test", "Y", "new", Cd::minutes(1)),
         ];
-        assert_eq!(
-            draw(&a).0[0],
-            "bskyban   Following (+2 new)  R: jump to top"
-        );
+        assert_eq!(draw(&a).0[0], "bskyban   Following (+2 new)   Reposts");
         a.refresh_err = Some("down".into());
         assert_eq!(
             draw(&a).0[0],
-            "bskyban   Following (+2 new)  R: jump to top   ⚠ refresh failed"
+            "bskyban   Following (+2 new)   Reposts   ⚠ refresh failed"
         );
         a.new_posts.clear();
-        assert_eq!(draw(&a).0[0], "bskyban   Following   ⚠ refresh failed");
+        assert_eq!(
+            draw(&a).0[0],
+            "bskyban   Following   Reposts   ⚠ refresh failed"
+        );
     }
 
     #[test]
@@ -829,7 +852,7 @@ mod tests {
                 "error: refresh: boom",
                 "checking for new posts…",
                 "↑ ↓ move  → post  b block  f follow  k keep  u unfollow  U undo",
-                "enter/o open link  R refresh  F following  q quit"
+                "tab switch  enter/o open link  R refresh  F following  q quit"
             ]
         );
         a.more_busy = true;
@@ -1104,7 +1127,7 @@ mod detail_tests {
         let a = loaded_app(120, 30);
         let (r, links) = rows(&a);
         let expected = [
-            ("bskyban   Following", ""),
+            ("bskyban   Following   Reposts (0)", ""),
             ("", ""),
             ("Alice Example  1 of 3", "▸ This post · 1 of 3"),
             ("@alice.test", "┃ 5m ago"),
@@ -1140,7 +1163,7 @@ mod detail_tests {
         let hints = a.hint_lines();
         assert_eq!(&r[30 - hints.len()..], hints.as_slice());
         assert!(
-            hints[0].starts_with("↑ ↓ prev/next  PgUp PgDn scroll  esc back  b block"),
+            hints[0].starts_with("← → prev/next  ↑ ↓ scroll  esc back  b block"),
             "{hints:?}"
         );
         assert!(hints.last().unwrap().ends_with("F following  q quit"));
@@ -1457,63 +1480,119 @@ mod action_tests {
     }
 
     #[test]
-    fn follows_browser_lists_accounts_with_bios() {
+    fn follows_browser_two_panel_layout_and_links() {
+        use crate::tui::feed::{PostsSlot, ProfileSlot};
         let mut a = app();
-        a.follows = Some(browser(
-            vec![
-                account("x1", "Ex One", "  likes   birds \x1b[31m "),
-                account("x2", "", ""),
-                account(
-                    "x3",
-                    "Ex Three",
-                    "an extraordinarily long biography that certainly will not fit in the eighty columns we have here",
-                ),
-            ],
-            "more",
-            1,
-        ));
-        let r = rows(&a);
-        assert_eq!(r[0], "bskyban   Following");
-        assert_eq!(r[2], "Accounts followed by @alice.test");
-        assert_eq!(&r[4..6], ["  Ex One (@x1.test)", "  likes birds"]);
-        assert_eq!(
-            r[6], "▸ x2.test (@x2.test)",
-            "no display name falls back to the handle; no bio, no second line"
-        );
-        assert_eq!(r[7], "  Ex Three (@x3.test)");
+        a.on_msg(Msg::Resize(120, 24), now());
+        let mut p1 = account("x1", "Ex One", "Writes about birds.");
+        p1.avatar = "https://cdn/x1.jpg".into();
+        p1.created_at = (now().wall - chrono::Duration::days(400)).to_rfc3339();
+        p1.followers_count = 42;
+        p1.follows_count = 7;
+        p1.posts_count = 100;
+        let p2 = account("x2", "Ex Two", "Bio two");
+        a.profiles
+            .insert("did:x1".into(), ProfileSlot::Loaded(Box::new(p1.clone())));
+        let recent = crate::bsky::Post {
+            text: "A recent post by ex one".into(),
+            created_at: (now().wall - chrono::Duration::hours(2)).to_rfc3339(),
+            ..Default::default()
+        };
+        a.posts
+            .insert("did:x1".into(), PostsSlot::Loaded(vec![recent]));
+        a.follows = Some(browser(vec![p1, p2], "more", 0));
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+        let links = render(&a, &mut buf, now());
+        let r = buffer_text(&buf);
+        assert_eq!(r[0], "bskyban   Accounts followed by @alice.test");
+        assert_eq!(r[2], format!("{:<52}Recent posts", "Ex One  1 of 2+"));
+        assert_eq!(r[3], "@x1.test");
+        assert_eq!(r[4], format!("{:<52}2h ago", "open profile ↗"));
+        assert_eq!(r[5], format!("{:<52}  A recent post by ex one", ""));
+        assert!(r.iter().any(|l| l.starts_with("Account age  13mo")));
+        assert!(r.iter().any(|l| l.starts_with("Followers    42")));
+        assert!(r.iter().any(|l| l.starts_with("Writes about birds.")));
         assert!(
-            r[8].starts_with("  an extraordinarily long")
-                && r[8].ends_with('…')
-                && r[8].chars().count() <= 80,
-            "{}",
-            r[8]
+            links
+                .iter()
+                .any(|l| { l.x == 0 && l.y == 4 && l.url == "https://bsky.app/profile/x1.test" })
         );
-        assert_eq!(r[9], "↓ load more", "more pages are available");
         assert_eq!(
             r.last().unwrap(),
-            "↑ ↓ move · enter open profile · esc back"
+            "← → move · ↑ ↓ scroll · enter open profile · esc back"
         );
+
+        // Without a cursor, no trailing '+' is shown.
+        a.follows.as_mut().unwrap().cursor.clear();
+        assert!(rows(&a)[2].starts_with("Ex One  1 of 2  "));
     }
 
     #[test]
     fn follows_browser_states() {
+        use crate::tui::feed::PostsSlot;
         let mut a = app();
         let mut b = browser(vec![], "", 0);
         b.loaded = false;
         b.loading = true;
+        a.spin_frame = 0;
         a.follows = Some(b.clone());
-        assert_eq!(rows(&a)[4], "Loading…");
+        assert_eq!(rows(&a)[2], "⣾ loading…");
         b.loading = false;
         b.loaded = true;
         a.follows = Some(b.clone());
-        assert_eq!(rows(&a)[4], "No accounts found.");
+        assert_eq!(rows(&a)[2], "No accounts found.");
+
+        // Scrollable recent posts add [pct%] to the follows header.
+        a.on_msg(Msg::Resize(120, 16), now());
         a.follows = Some(browser(vec![account("x1", "One", "")], "", 0));
-        a.follows.as_mut().unwrap().loading = true;
-        assert!(rows(&a).iter().any(|l| l == "Loading more…"));
+        a.posts.insert(
+            "did:x1".into(),
+            PostsSlot::Loaded(
+                (0..12)
+                    .map(|i| crate::bsky::Post {
+                        text: format!("recent {i}"),
+                        created_at: (now().wall - chrono::Duration::days(i + 1)).to_rfc3339(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        );
+        let r = rows(&a);
+        assert!(r[0].ends_with("[0%]"), "{}", r[0]);
+        assert!(
+            r.iter().any(|l| l.contains("loading profile…")),
+            "profile placeholder shown until loaded"
+        );
+
         a.err = Some("load following: boom".into());
         let r = rows(&a);
         assert!(r.iter().any(|l| l == "error: load following: boom"));
         assert_eq!(r.last().unwrap(), "R retry · esc back");
+    }
+
+    #[test]
+    fn follows_browser_stacks_on_narrow_terminal() {
+        use crate::tui::feed::{PostsSlot, ProfileSlot};
+        let mut a = app();
+        a.on_msg(Msg::Resize(70, 32), now());
+        let p = account("x1", "Ex One", "Bio line");
+        a.profiles
+            .insert("did:x1".into(), ProfileSlot::Loaded(Box::new(p.clone())));
+        let recent = crate::bsky::Post {
+            text: "recent".into(),
+            created_at: (now().wall - chrono::Duration::minutes(10)).to_rfc3339(),
+            ..Default::default()
+        };
+        a.posts
+            .insert("did:x1".into(), PostsSlot::Loaded(vec![recent]));
+        a.follows = Some(browser(vec![p], "c", 0));
+        let r = rows(&a);
+        assert_eq!(r[0], "bskyban   Accounts followed by @alice.test");
+        assert_eq!(r[2], "Ex One  1 of 1+");
+        let rp = r.iter().position(|l| l == "Recent posts").unwrap();
+        assert!(rp > 2 && r[rp - 1].is_empty());
+        assert!(r.iter().all(|l| l.chars().count() <= 70));
     }
 
     #[test]
@@ -1573,5 +1652,319 @@ mod action_tests {
             crate::store::Entry::now("alice.test", "blocked"),
         );
         assert!(rows(&a)[2].ends_with(" blocked"));
+    }
+}
+
+#[cfg(test)]
+mod tab_and_review_tests {
+    use super::*;
+    use crate::app::RepostCtx;
+    use crate::bsky::{Post, PostStats, Profile};
+    use crate::store::Entry;
+    use crate::tui::feed::{Msg, PostsSlot, ProfileSlot};
+    use crate::tui::theme::Theme;
+    use chrono::{Duration as Cd, TimeZone, Utc};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    fn now() -> Now {
+        Now {
+            mono: std::time::Instant::now(),
+            wall: Utc.with_ymd_and_hms(2026, 11, 4, 12, 0, 0).unwrap(),
+        }
+    }
+
+    fn prof(did: &str, handle: &str, name: &str) -> Profile {
+        Profile {
+            did: did.into(),
+            handle: handle.into(),
+            display_name: name.into(),
+            description: format!("Bio for {name}"),
+            avatar: "https://cdn/av.jpg".into(),
+            created_at: (now().wall - Cd::days(400)).to_rfc3339(),
+            followers_count: 100,
+            follows_count: 50,
+            posts_count: 200,
+            ..Default::default()
+        }
+    }
+
+    fn draw_tb(a: &FeedApp) -> (Buffer, Vec<String>, Vec<LinkRegion>) {
+        let backend = TestBackend::new(a.width, a.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut links = Vec::new();
+        terminal
+            .draw(|f| {
+                links = render(a, f.buffer_mut(), now());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let lines = buffer_text(&buf);
+        (buf, lines, links)
+    }
+
+    fn feed_app_with_reposts(w: u16, h: u16) -> FeedApp {
+        let mut a = FeedApp::new_feed(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.follow_loading = false;
+        a.loading = false;
+        a.on_msg(Msg::Resize(w, h), now());
+
+        let p0 = prof("did:c0", "c0.test", "Carol");
+        let p1 = prof("did:c1", "c1.test", "Dave");
+        let mut it = FeedItem {
+            uri: "at://did:c0/app.bsky.feed.post/rp1".into(),
+            author: p0.clone(),
+            stats: PostStats {
+                likes: 4,
+                reposts: 2,
+                replies: 1,
+                quotes: 0,
+            },
+            ..Default::default()
+        };
+        it.post.text = "A reposted post worth reviewing".into();
+        it.post.created_at = (now().wall - Cd::minutes(15)).to_rfc3339();
+        let older = Post {
+            text: "An older post by Carol".into(),
+            created_at: (now().wall - Cd::days(2)).to_rfc3339(),
+            ..Default::default()
+        };
+        let mut ctxs = HashMap::new();
+        ctxs.insert(
+            "did:c0".into(),
+            RepostCtx {
+                post: it.post.clone(),
+                item: it,
+                by: vec!["r1.test".into(), "r2.test".into()],
+            },
+        );
+        a.list = vec![p0.clone(), p1];
+        a.ctxs = Some(ctxs);
+        a.profiles
+            .insert("did:c0".into(), ProfileSlot::Loaded(Box::new(p0.clone())));
+        a.posts.insert(
+            "did:c0".into(),
+            PostsSlot::Loaded(vec![a.ctxs.as_ref().unwrap()["did:c0"].post.clone(), older]),
+        );
+        a
+    }
+
+    #[test]
+    fn multi_tab_bar_styling_counts_and_scroll_pos() {
+        let mut a = feed_app_with_reposts(120, 20);
+        let mut extra = FeedItem {
+            uri: "at://did:n/app.bsky.feed.post/n1".into(),
+            ..Default::default()
+        };
+        extra.post.text = "n1".into();
+        a.new_posts = vec![extra.clone(), extra];
+        a.refresh_err = Some("down".into());
+
+        // Following active: underlined heading, Reposts dim.
+        let (buf, lines, _) = draw_tb(&a);
+        assert_eq!(
+            lines[0],
+            "bskyban   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
+        );
+        let fol_x = lines[0].find("Following").unwrap() as u16;
+        let rep_x = lines[0].find("Reposts (2)").unwrap() as u16;
+        let warn_x = lines[0].find("⚠ refresh failed").unwrap() as u16;
+        assert!(
+            buf[(fol_x, 0)]
+                .style()
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(buf[(fol_x, 0)].style().fg, a.theme.heading);
+        assert!(
+            !buf[(rep_x, 0)]
+                .style()
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(buf[(rep_x, 0)].style().fg, a.theme.dim);
+        assert_eq!(buf[(warn_x, 0)].style().fg, a.theme.warn);
+
+        // Switching to Reposts flips underline/dim and shows scroll_pos when scrollable.
+        a.tab = 1;
+        a.posts.insert(
+            "did:c0".into(),
+            PostsSlot::Loaded(
+                (0..10)
+                    .map(|i| Post {
+                        text: format!("older {i}"),
+                        created_at: (now().wall - Cd::days(i + 2)).to_rfc3339(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        );
+        let (buf, lines, _) = draw_tb(&a);
+        assert!(
+            lines[0].starts_with("bskyban   Following (+2 new)   Reposts (2)   ⚠ refresh failed")
+                && lines[0].ends_with("[0%]"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !buf[(fol_x, 0)]
+                .style()
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(buf[(fol_x, 0)].style().fg, a.theme.dim);
+        assert!(
+            buf[(rep_x, 0)]
+                .style()
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(buf[(rep_x, 0)].style().fg, a.theme.heading);
+    }
+
+    #[test]
+    fn reposts_tab_loading_active_badges_and_caught_up() {
+        let mut a = feed_app_with_reposts(120, 26);
+        a.tab = 1;
+        a.loading = true;
+        let (_, lines, _) = draw_tb(&a);
+        assert_eq!(lines[0], "bskyban   Following   Reposts");
+        assert_eq!(lines[2], "⣾ loading…");
+
+        a.loading = false;
+        let (_, lines, links) = draw_tb(&a);
+        assert_eq!(lines[0], "bskyban   Following   Reposts (2)");
+        assert_eq!(
+            lines[2],
+            format!("{:<52}Reposted by @r1.test, @r2.test", "Carol  1 of 2")
+        );
+        assert!(lines.iter().any(|l| l.contains("▸ Reposted post")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("┃   A reposted post worth reviewing"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("┃ 4 likes · 2 reposts · 1 reply · 0 quotes · open post ↗"))
+        );
+        assert!(lines.iter().any(|l| l.contains("Recent posts")));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("A reposted post worth reviewing"))
+                .count(),
+            1,
+            "reposted post is omitted from Recent posts"
+        );
+        assert!(lines.iter().any(|l| l.contains("An older post by Carol")));
+        assert!(
+            links
+                .iter()
+                .any(|l| l.url == "https://bsky.app/profile/c0.test/post/rp1")
+        );
+        let hints = a.hint_lines().join(" ");
+        assert!(hints.contains("s skip") && hints.contains("tab switch"));
+
+        // Handled-state badges render in the left panel.
+        for (decision, badge) in [
+            ("blocked", "● blocked"),
+            ("followed", "● followed"),
+            ("kept", "● kept"),
+            ("skipped", "● skipped"),
+        ] {
+            a.state
+                .entries
+                .insert("did:c0".into(), Entry::now("c0.test", decision));
+            let (_, lines, _) = draw_tb(&a);
+            assert!(
+                lines.iter().any(|l| l.starts_with(badge)),
+                "missing {badge} in {lines:?}"
+            );
+        }
+
+        // Caught-up state.
+        a.idx = a.list.len();
+        let (buf, lines, _) = draw_tb(&a);
+        assert_eq!(lines[2], "All caught up — nothing new. (← to go back)");
+        assert_eq!(buf[(0, 2)].style().fg, a.theme.ok);
+    }
+
+    #[test]
+    fn review_mode_single_tab_loading_active_badges_and_caught_up() {
+        let mut a = FeedApp::new_review(
+            Theme::named("dark", true, true),
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.on_msg(Msg::Resize(120, 18), now());
+
+        // Loading state
+        let (_, lines, _) = draw_tb(&a);
+        assert_eq!(lines[0], "bskyban review");
+        assert_eq!(lines[2], "⣾ loading…");
+
+        // Active follower: Recent posts only (no Reposted by / Reposted post)
+        let f0 = prof("did:f0", "f0.test", "Fiona");
+        let f1 = prof("did:f1", "f1.test", "Greg");
+        a.loading = false;
+        a.list = vec![f0.clone(), f1];
+        a.profiles
+            .insert("did:f0".into(), ProfileSlot::Loaded(Box::new(f0)));
+        a.posts.insert(
+            "did:f0".into(),
+            PostsSlot::Loaded(
+                (0..10)
+                    .map(|i| Post {
+                        text: format!("follower post {i}"),
+                        created_at: (now().wall - Cd::hours(i + 1)).to_rfc3339(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        );
+        let (_, lines, _) = draw_tb(&a);
+        assert!(
+            lines[0].starts_with("bskyban review   [0%]"),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(lines[2], format!("{:<52}Recent posts", "Fiona  1 of 2"));
+        let all = lines.join("\n");
+        assert!(!all.contains("Reposted by") && !all.contains("Reposted post"));
+        let hints = a.hint_lines().join(" ");
+        assert!(
+            hints.contains("s skip")
+                && !hints.contains("tab switch")
+                && !hints.contains("R refresh")
+                && !hints.contains("open link"),
+            "{hints}"
+        );
+
+        // Badges in review mode
+        a.state
+            .entries
+            .insert("did:f0".into(), Entry::now("f0.test", "skipped"));
+        let (_, lines, _) = draw_tb(&a);
+        assert!(lines.iter().any(|l| l.starts_with("● skipped")));
+
+        // Caught-up state
+        a.idx = 2;
+        let (buf, lines, _) = draw_tb(&a);
+        assert_eq!(lines[2], "All caught up — nothing new. (← to go back)");
+        assert_eq!(buf[(0, 2)].style().fg, a.theme.ok);
     }
 }

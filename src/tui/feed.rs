@@ -433,7 +433,14 @@ impl FeedApp {
         if self.loading || self.follow_loading || self.busy {
             return true;
         }
-        if (self.active() == TabId::Candidates || self.in_post)
+        if self
+            .follows
+            .as_ref()
+            .is_some_and(|b| b.loading && b.accounts.is_empty())
+        {
+            return true;
+        }
+        if (self.follows.is_some() || self.active() == TabId::Candidates || self.in_post)
             && let Some(p) = self.subject()
         {
             return !matches!(self.profiles.get(&p.did), Some(ProfileSlot::Loaded(_)))
@@ -461,7 +468,7 @@ impl FeedApp {
             return if self.err.is_some() {
                 vec!["R retry".into(), "esc back".into()]
             } else {
-                ["↑ ↓ move", "enter open profile", "esc back"]
+                ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
                     .map(String::from)
                     .to_vec()
             };
@@ -474,10 +481,21 @@ impl FeedApp {
                 .map(String::from)
                 .to_vec();
         }
-        let mut items: Vec<&str> = if self.in_post {
+        let mut items: Vec<&str> = if self.active() == TabId::Candidates {
             vec![
-                "↑ ↓ prev/next",
-                "PgUp PgDn scroll",
+                "← → move",
+                "↑ ↓ scroll",
+                "b block",
+                "f follow",
+                "k keep",
+                "s skip",
+                "u unfollow",
+                "U undo",
+            ]
+        } else if self.in_post {
+            vec![
+                "← → prev/next",
+                "↑ ↓ scroll",
                 "esc back",
                 "b block",
                 "f follow",
@@ -496,11 +514,17 @@ impl FeedApp {
                 "U undo",
             ]
         };
-        items.push("enter/o open link");
-        if self.selected().is_some_and(|i| !i.post.images.is_empty()) {
-            items.push("i open images");
+        if self.tabs.len() > 1 {
+            items.push("tab switch");
         }
-        items.extend(["R refresh", "F following", "q quit"]);
+        if self.has_timeline {
+            items.push("enter/o open link");
+            if self.selected().is_some_and(|i| !i.post.images.is_empty()) {
+                items.push("i open images");
+            }
+            items.push("R refresh");
+        }
+        items.extend(["F following", "q quit"]);
         items.into_iter().map(String::from).collect()
     }
 
@@ -618,15 +642,18 @@ impl FeedApp {
         (l, w - l - PANEL_GAP, false)
     }
 
-    /// Scrollable lines of the right-hand panel (empty outside detail/candidate views).
+    /// Scrollable lines of the right-hand panel (empty outside detail/candidate/follows views).
     pub fn right_lines(&self, now: Now) -> Vec<PLine> {
         let (_, rw, _) = self.panel_widths();
+        if self.follows.is_some() {
+            return self
+                .subject()
+                .map(|p| self.recent_lines(&p.did, rw, &Post::default(), now))
+                .unwrap_or_default();
+        }
         match self.active() {
             TabId::Candidates if !self.loading && self.idx < self.list.len() => {
-                let did = &self.list[self.idx].did;
-                let cur_post = self.ctxs.as_ref().and_then(|c| c.get(did)).map(|r| &r.post);
-                let empty = Post::default();
-                self.recent_lines(did, rw, cur_post.unwrap_or(&empty), now)
+                self.cand_right(rw, now)
             }
             TabId::Following if self.in_post && self.cur < self.items.len() => {
                 self.post_right(rw, now)
@@ -652,27 +679,38 @@ impl FeedApp {
         self.scroll = self.scroll.min(max);
     }
 
-    /// Profile and recent posts for the current and next author (candidates tab or detail view).
-    pub fn prefetch(&mut self) -> Vec<Effect> {
-        let dids: Vec<String> = match self.active() {
-            TabId::Candidates => (self.idx..=self.idx + 1)
-                .filter_map(|i| self.list.get(i).map(|p| p.did.clone()))
-                .collect(),
-            TabId::Following if self.in_post => (self.cur..=self.cur + 1)
-                .filter_map(|i| self.items.get(i).map(|it| it.author.did.clone()))
-                .collect(),
-            _ => return Vec::new(),
-        };
-        let mut effects = Vec::new();
-        for did in dids {
-            if self.profiles.contains_key(&did) {
-                continue;
-            }
-            self.profiles.insert(did.clone(), ProfileSlot::Loading);
-            self.posts.insert(did.clone(), PostsSlot::Loading);
-            effects.push(Effect::FetchProfile { did });
+    fn fetch_profile_if_missing(&mut self, did: String) -> Option<Effect> {
+        if self.profiles.contains_key(&did) && self.posts.contains_key(&did) {
+            return None;
         }
-        effects
+        self.profiles
+            .entry(did.clone())
+            .or_insert(ProfileSlot::Loading);
+        self.posts.entry(did.clone()).or_insert(PostsSlot::Loading);
+        Some(Effect::FetchProfile { did })
+    }
+
+    /// Profile and recent posts for the current and next author (follows browser, candidates
+    /// tab, or detail view).
+    pub fn prefetch(&mut self) -> Vec<Effect> {
+        let dids: Vec<String> = if let Some(b) = &self.follows {
+            (b.selected..=b.selected + 1)
+                .filter_map(|i| b.accounts.get(i).map(|p| p.did.clone()))
+                .collect()
+        } else {
+            match self.active() {
+                TabId::Candidates => (self.idx..=self.idx + 1)
+                    .filter_map(|i| self.list.get(i).map(|p| p.did.clone()))
+                    .collect(),
+                TabId::Following if self.in_post => (self.cur..=self.cur + 1)
+                    .filter_map(|i| self.items.get(i).map(|it| it.author.did.clone()))
+                    .collect(),
+                _ => return Vec::new(),
+            }
+        };
+        dids.into_iter()
+            .filter_map(|did| self.fetch_profile_if_missing(did))
+            .collect()
     }
 
     /// Handles `↑`/`↓`/`PgUp`/`PgDn` scrolling for the right panel.
@@ -698,7 +736,7 @@ impl FeedApp {
             return self.pick_key(key.code);
         }
         if self.follows.is_some() && !ctrl_c {
-            return self.follows_key(key.code);
+            return self.follows_key(key.code, now);
         }
         if ctrl_c || (key.code == KeyCode::Char('q') && key.modifiers.is_empty()) {
             return self.quit_key();
@@ -886,6 +924,7 @@ impl FeedApp {
             loading: false,
             loaded: false,
         });
+        self.scroll = 0;
         self.err = None;
         self.status.clear();
         self.load_follows()
@@ -906,31 +945,63 @@ impl FeedApp {
         }]
     }
 
-    fn follows_key(&mut self, code: KeyCode) -> Vec<Effect> {
-        let Some(b) = self.follows.as_mut() else {
+    fn follows_key(&mut self, code: KeyCode, now: Now) -> Vec<Effect> {
+        if self.scroll_keys(code, now) {
             return Vec::new();
+        }
+        let target = {
+            let Some(b) = self.follows.as_ref() else {
+                return Vec::new();
+            };
+            match code {
+                KeyCode::Left | KeyCode::Char('h') => Some(b.selected.saturating_sub(1)),
+                KeyCode::Right | KeyCode::Char('l') => Some(b.selected + 1),
+                KeyCode::Home => Some(0),
+                KeyCode::End => Some(b.accounts.len().saturating_sub(1)),
+                _ => None,
+            }
         };
+        if let Some(i) = target {
+            let need_more = {
+                let b = self.follows.as_mut().unwrap();
+                b.selected = i.min(b.accounts.len().saturating_sub(1));
+                b.loaded && !b.cursor.is_empty() && b.selected + 2 >= b.accounts.len()
+            };
+            self.scroll = 0;
+            self.status.clear();
+            self.err = None;
+            let mut effects = self.prefetch();
+            if need_more {
+                effects.extend(self.load_follows());
+            }
+            return effects;
+        }
         match code {
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') => {
                 self.follows = None;
                 self.err = None;
-            }
-            KeyCode::Up => b.selected = b.selected.saturating_sub(1),
-            KeyCode::Down => {
-                if b.selected + 1 < b.accounts.len() {
-                    b.selected += 1;
-                }
-                if b.selected + 1 >= b.accounts.len() && b.loaded && !b.cursor.is_empty() {
-                    return self.load_follows();
-                }
+                self.scroll = 0;
             }
             KeyCode::Char('R') => {
-                if !b.loaded || !b.cursor.is_empty() {
-                    return self.load_follows();
+                let mut effects = self.prefetch();
+                let need_load = self
+                    .follows
+                    .as_ref()
+                    .is_some_and(|b| !b.loaded || !b.cursor.is_empty());
+                if need_load {
+                    effects.extend(self.load_follows());
                 }
+                if !effects.is_empty() || self.err.is_some() {
+                    self.err = None;
+                }
+                return effects;
             }
             KeyCode::Enter | KeyCode::Char('o') => {
-                if let Some(p) = b.accounts.get(b.selected) {
+                if let Some(p) = self
+                    .follows
+                    .as_ref()
+                    .and_then(|b| b.accounts.get(b.selected))
+                {
                     return vec![Effect::Open {
                         urls: vec![format!("https://bsky.app/profile/{}", p.did)],
                         status: format!("opened @{}'s profile", p.handle),
@@ -1215,6 +1286,7 @@ impl FeedApp {
                         b.cursor = cursor;
                         b.loaded = true;
                         self.err = None;
+                        return self.prefetch();
                     }
                 }
                 Vec::new()
@@ -2274,6 +2346,7 @@ mod tests {
                 "k keep",
                 "u unfollow",
                 "U undo",
+                "tab switch",
                 "enter/o open link",
                 "R refresh",
                 "F following",
@@ -3054,30 +3127,75 @@ mod tests {
     #[test]
     fn follows_browser_pages_in_on_demand_and_opens_profiles() {
         let mut a = authored(2);
+        a.height = 12;
         let now = Now::current();
         let req = open_browser(&mut a, now);
         assert!(a.follows.as_ref().unwrap().loading);
+        assert!(a.needs_spin());
         assert_eq!(
             a.hint_items(),
-            ["↑ ↓ move", "enter open profile", "esc back"]
+            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
         );
-        deliver(&mut a, req, follow_page(3, "more"), now);
+        let eff = deliver(&mut a, req, follow_page(3, "more"), now);
+        assert_eq!(fetches(&eff), ["did:f0", "did:f1"]);
         let b = a.follows.as_ref().unwrap();
         assert_eq!((b.accounts.len(), b.loaded, b.loading), (3, true, false));
-        assert!(
-            a.on_key(key(KeyCode::Down), now).is_empty(),
-            "not at the end yet"
+
+        // Up/Down/PgDn/PgUp scroll the selected followed account's recent posts.
+        a.posts.insert(
+            "did:f0".into(),
+            PostsSlot::Loaded(
+                (0..15)
+                    .map(|i| Post {
+                        text: format!("follow post {i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
         );
-        // reaching the last account with more pages available loads the next one...
-        let eff = a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Down), now);
+        assert_eq!(a.scroll, 1);
+        a.on_key(key(KeyCode::PageDown), now);
+        assert!(a.scroll > 1);
+        a.on_key(key(KeyCode::Up), now);
+        a.on_key(key(KeyCode::PageUp), now);
+        assert_eq!(a.scroll, 0);
+
+        // Reaching within 2 of the end (index 1 of 3) auto-loads the next page.
+        a.scroll = 3;
+        let eff = a.on_key(key(KeyCode::Right), now);
+        assert_eq!(a.scroll, 0);
+        assert_eq!(a.follows.as_ref().unwrap().selected, 1);
         assert!(
-            matches!(&eff[..], [Effect::LoadFollows { cursor, .. }] if cursor == "more"),
+            eff.iter()
+                .any(|e| matches!(e, Effect::LoadFollows { cursor, .. } if cursor == "more")),
+            "{eff:?}"
+        );
+        assert!(
+            eff.iter()
+                .any(|e| matches!(e, Effect::FetchProfile { did } if did == "did:f2")),
             "{eff:?}"
         );
         // ...but only once while that page is in flight
-        assert!(a.on_key(key(KeyCode::Down), now).is_empty());
+        assert!(
+            a.on_key(key(KeyCode::Char('l')), now)
+                .iter()
+                .all(|e| !matches!(e, Effect::LoadFollows { .. }))
+        );
+        assert_eq!(a.follows.as_ref().unwrap().selected, 2);
         deliver(&mut a, req, follow_page(2, ""), now);
         assert_eq!(a.follows.as_ref().unwrap().accounts.len(), 5);
+
+        a.on_key(key(KeyCode::Char('h')), now);
+        assert_eq!(a.follows.as_ref().unwrap().selected, 1);
+        a.on_key(key(KeyCode::Home), now);
+        assert_eq!(a.follows.as_ref().unwrap().selected, 0);
+        a.on_key(key(KeyCode::End), now);
+        assert_eq!(a.follows.as_ref().unwrap().selected, 4);
+        a.on_key(key(KeyCode::Left), now);
+        assert_eq!(a.follows.as_ref().unwrap().selected, 3);
+        a.on_key(key(KeyCode::Left), now);
+        assert_eq!(a.follows.as_ref().unwrap().selected, 2);
         let eff = a.on_key(key(KeyCode::Enter), now);
         let [
             Effect::Open {
@@ -3159,6 +3277,55 @@ mod tests {
         assert!(
             a.on_key(key(KeyCode::Char('R')), now).is_empty(),
             "nothing more to load"
+        );
+        // R retries a failed profile/posts fetch for the selected followed account
+        a.on_msg(
+            Msg::Profile {
+                did: "did:f0".into(),
+                result: Err("profile down".into()),
+            },
+            now,
+        );
+        assert_eq!(a.err.as_deref(), Some("profile down"));
+        let eff = a.on_key(key(KeyCode::Char('R')), now);
+        assert_eq!(fetches(&eff), ["did:f0"]);
+        assert!(a.err.is_none());
+        // R retries a failed prefetch for the next account (selected + 1) and clears err
+        a.on_key(key(KeyCode::Esc), now);
+        let req_pair = open_browser(&mut a, now);
+        deliver(&mut a, req_pair, follow_page(2, ""), now);
+        a.on_msg(
+            Msg::Profile {
+                did: "did:f1".into(),
+                result: Err("next profile down".into()),
+            },
+            now,
+        );
+        assert_eq!(a.err.as_deref(), Some("next profile down"));
+        assert_eq!(a.hint_items(), ["R retry", "esc back"]);
+        let eff = a.on_key(key(KeyCode::Char('R')), now);
+        assert_eq!(fetches(&eff), ["did:f1"]);
+        assert!(a.err.is_none());
+        assert_eq!(
+            a.hint_items(),
+            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+        );
+        // R clears an unrelated error even with no missing profiles or pending pages
+        a.on_msg(
+            Msg::OpenDone {
+                result: Err("no browser".into()),
+                status: String::new(),
+                err_prefix: "open profile",
+            },
+            now,
+        );
+        assert_eq!(a.err.as_deref(), Some("open profile: no browser"));
+        assert_eq!(a.hint_items(), ["R retry", "esc back"]);
+        assert!(a.on_key(key(KeyCode::Char('R')), now).is_empty());
+        assert!(a.err.is_none());
+        assert_eq!(
+            a.hint_items(),
+            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
         );
         // a page for a browser that was closed and reopened is ignored
         a.on_key(key(KeyCode::Esc), now);
@@ -3546,6 +3713,91 @@ mod tests {
         assert_eq!(
             (ev.action.as_str(), ev.source.as_str(), ev.via.as_str()),
             ("keep", "tui:review", "")
+        );
+    }
+
+    #[test]
+    fn hint_items_match_each_view_mode() {
+        let mut a = feed_with_cands();
+        let now = Now::current();
+
+        // Following detail view
+        a.in_post = true;
+        assert_eq!(
+            a.hint_items(),
+            [
+                "← → prev/next",
+                "↑ ↓ scroll",
+                "esc back",
+                "b block",
+                "f follow",
+                "k keep",
+                "u unfollow",
+                "U undo",
+                "tab switch",
+                "enter/o open link",
+                "R refresh",
+                "F following",
+                "q quit"
+            ]
+        );
+        a.in_post = false;
+
+        // Reposts tab
+        a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(
+            a.hint_items(),
+            [
+                "← → move",
+                "↑ ↓ scroll",
+                "b block",
+                "f follow",
+                "k keep",
+                "s skip",
+                "u unfollow",
+                "U undo",
+                "tab switch",
+                "enter/o open link",
+                "i open images",
+                "R refresh",
+                "F following",
+                "q quit"
+            ]
+        );
+
+        // Follows browser (opened from the Reposts tab subject)
+        let eff = a.on_key(key(KeyCode::Char('F')), now);
+        assert!(matches!(
+            eff.as_slice(),
+            [Effect::LoadFollows { actor, .. }] if actor == "did:c0"
+        ));
+        assert_eq!(
+            a.hint_items(),
+            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+        );
+
+        // review mode (single-tab, no timeline)
+        let mut r = review_app(false);
+        r.on_msg(
+            Msg::CandidatesLoaded {
+                result: Ok((vec![cand_profile("did:f0", "f0.test")], None)),
+            },
+            now,
+        );
+        assert_eq!(
+            r.hint_items(),
+            [
+                "← → move",
+                "↑ ↓ scroll",
+                "b block",
+                "f follow",
+                "k keep",
+                "s skip",
+                "u unfollow",
+                "U undo",
+                "F following",
+                "q quit"
+            ]
         );
     }
 }
