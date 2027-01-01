@@ -27,6 +27,8 @@ pub struct FeedOptions {
     pub pages: usize,
     /// Include authors you skipped earlier.
     pub backlog: bool,
+    /// Optional fallback browser command from `config.json`.
+    pub browser: Option<String>,
 }
 
 /// Options for the follower review UI.
@@ -35,6 +37,8 @@ pub struct ReviewOptions {
     /// Include followers you skipped earlier.
     pub backlog: bool,
     pub motion: bool,
+    /// Optional fallback browser command from `config.json`.
+    pub browser: Option<String>,
 }
 
 /// Options for the own-posts UI.
@@ -44,6 +48,8 @@ pub struct PostsOptions {
     pub refresh: Duration,
     pub fancy: bool,
     pub motion: bool,
+    /// Optional fallback browser command from `config.json`.
+    pub browser: Option<String>,
 }
 
 /// Shows your Following timeline and Reposts tab until the user quits.
@@ -70,7 +76,7 @@ pub async fn run_feed(app: App, opts: FeedOptions) -> std::io::Result<()> {
         logfire.msg = "feed session",
         refresh_secs = opts.refresh.as_secs()
     );
-    runtime::run(feed, app.client, app.audit, loader)
+    runtime::run(feed, app.client, app.audit, loader, opts.browser)
         .instrument(span)
         .await
 }
@@ -96,7 +102,7 @@ pub async fn run_review(app: App, since: i64, opts: ReviewOptions) -> std::io::R
     };
     use tracing::Instrument;
     let span = tracing::info_span!("review session", logfire.msg = "review session");
-    runtime::run(review, app.client, app.audit, loader)
+    runtime::run(review, app.client, app.audit, loader, opts.browser)
         .instrument(span)
         .await
 }
@@ -118,7 +124,13 @@ pub async fn run_posts(app: App, opts: PostsOptions) -> std::io::Result<()> {
         logfire.msg = "posts session",
         refresh_secs = opts.refresh.as_secs()
     );
-    runtime::run(posts, app.client, app.audit, CandidateLoader::Posts)
-        .instrument(span)
-        .await
+    runtime::run(
+        posts,
+        app.client,
+        app.audit,
+        CandidateLoader::Posts,
+        opts.browser,
+    )
+    .instrument(span)
+    .await
 }

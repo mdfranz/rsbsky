@@ -20,6 +20,20 @@ cargo run -- feed --list --backlog
 ```
 Checks: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`.
 
+## Configuration & Windows Credential Manager
+
+Instead of environment variables, you can save non-secret defaults in `config.json` (in your state directory, or `BSKYBAN_CONFIG`) and on Windows store your app password encrypted in **Windows Credential Manager**:
+
+```powershell
+rsbsky config set          # interactive prompts (hidden password input)
+rsbsky config show         # shows settings and password status (never prints the secret)
+rsbsky config path         # prints config.json location
+rsbsky config clear        # deletes config.json and any stored password
+```
+
+You can also pass flags to `rsbsky config set` (`--handle`, `--pds`, `--theme`, `--fancy`, `--motion`, `--state`, `--audit`, `--browser`, `--password`, `--password-stdin`, `--unset <key>`).
+Precedence is always: **CLI flags > environment variables > `config.json` / Windows Credential Manager > defaults**.
+
 ## Optional observability (Logfire)
 
 Set `LOGFIRE_TOKEN` (a [Logfire write token](https://logfire.pydantic.dev/docs/how-to-guides/create-write-tokens/))
