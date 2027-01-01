@@ -251,6 +251,24 @@ impl FeedApp {
         lines
     }
 
+    /// The scrollable right-hand panel for a candidate (Reposts tab or `review`).
+    pub fn cand_right(&self, cw: i64, now: Now) -> Vec<PLine> {
+        let Some(p) = self.subject() else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        let mut cur = Post::default();
+        if let Some(rc) = self.ctxs.as_ref().and_then(|c| c.get(&p.did)) {
+            let by = format!("Reposted by @{}", rc.by.join(", @"));
+            lines.push(PLine::text(by, self.theme.accent_style()));
+            lines.push(PLine::blank());
+            lines.extend(self.current_post("Reposted post", &rc.post, &rc.item, cw, now));
+            cur = rc.post.clone();
+        }
+        lines.extend(self.recent_lines(&p.did, cw, &cur, now));
+        lines
+    }
+
     /// The scrollable right-hand panel for the post under the cursor.
     pub fn post_right(&self, cw: i64, now: Now) -> Vec<PLine> {
         let it = &self.items[self.cur];
@@ -281,12 +299,17 @@ impl FeedApp {
         Some(PLine::text(text, style))
     }
 
-    /// The account being looked at: the current candidate or the author of the current
-    /// timeline post, with the fetched profile replacing the summary once it has loaded.
+    /// The account being looked at: the selected followed account (`F`), the current
+    /// candidate, or the author of the current timeline post, with the fetched profile
+    /// replacing the summary once it has loaded.
     pub fn subject(&self) -> Option<Profile> {
-        let p = match self.active() {
-            TabId::Candidates => self.list.get(self.idx)?.clone(),
-            TabId::Following => self.items.get(self.cur)?.author.clone(),
+        let p = if let Some(b) = &self.follows {
+            b.accounts.get(b.selected)?.clone()
+        } else {
+            match self.active() {
+                TabId::Candidates => self.list.get(self.idx)?.clone(),
+                TabId::Following => self.items.get(self.cur)?.author.clone(),
+            }
         };
         Some(match self.profiles.get(&p.did) {
             Some(ProfileSlot::Loaded(full)) => (**full).clone(),
