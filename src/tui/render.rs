@@ -267,6 +267,9 @@ impl FeedApp {
             if !self.new_posts.is_empty() {
                 spans.push(span(format!(" (+{} new)", self.new_posts.len()), th.base()));
             }
+            if self.refresh_err.is_some() {
+                spans.push(span("   ⚠ refresh failed", th.warn_style()));
+            }
             spans.extend(self.scroll_pos(rl, now));
             return Line::from(spans);
         }
@@ -2161,7 +2164,7 @@ mod commit_tests {
 mod compose_and_posts_tests {
     use super::*;
     use crate::bsky::{Post, Profile};
-    use crate::tui::feed::{Msg, PostsSlot};
+    use crate::tui::feed::{CheckOutcome, Effect, Msg, PostsSlot};
     use crate::tui::theme::Theme;
     use chrono::{Duration as Cd, TimeZone, Utc};
     use ratatui::Terminal;
@@ -2360,5 +2363,80 @@ mod compose_and_posts_tests {
             ),
         );
         assert_eq!(draw_tb(&a).1[0], "rsbsky posts   [0%]");
+    }
+
+    #[test]
+    fn posts_view_shows_and_clears_refresh_failed_warning() {
+        let mut a = FeedApp::new_posts(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.on_msg(Msg::Resize(120, 18), now());
+
+        // Loading and empty states match docs/compat.md.
+        assert_eq!(draw_tb(&a).1[2], "⣾ loading timeline…");
+        a.follow_loading = false;
+        assert_eq!(draw_tb(&a).1[2], "Your timeline is empty.");
+
+        a.items = vec![item("own1", "did:me", "me.test", "my own post")];
+
+        // Trigger a background check and fail it.
+        let eff = a.on_msg(Msg::RefreshTick, now());
+        let id = eff
+            .iter()
+            .find_map(|e| match e {
+                Effect::Check {
+                    id, manual: false, ..
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("background check effect");
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Err("down".into()),
+            },
+            now(),
+        );
+        let (buf, lines) = draw_tb(&a);
+        assert_eq!(lines[0], "rsbsky posts   ⚠ refresh failed");
+        let warn_x = lines[0].chars().position(|c| c == '⚠').unwrap() as u16;
+        assert_eq!(buf[(warn_x, 0)].style().fg, a.theme.warn);
+
+        // Coexists with the (+N new) indicator.
+        a.new_posts = vec![item("n1", "did:me", "me.test", "new 1")];
+        assert_eq!(draw_tb(&a).1[0], "rsbsky posts (+1 new)   ⚠ refresh failed");
+
+        // A subsequent successful background check clears the warning.
+        let eff = a.on_msg(Msg::RefreshTick, now());
+        let id = eff
+            .iter()
+            .find_map(|e| match e {
+                Effect::Check {
+                    id, manual: false, ..
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("second background check effect");
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(CheckOutcome {
+                    items: vec![],
+                    gap: false,
+                }),
+            },
+            now(),
+        );
+        assert!(a.refresh_err.is_none());
+        let header = &draw_tb(&a).1[0];
+        assert!(!header.contains("⚠ refresh failed"), "{header}");
+        assert_eq!(header, "rsbsky posts");
     }
 }
