@@ -18,6 +18,7 @@ use super::actions::{ActMsg, ActRequest, UndoEntry};
 use super::detail::PLine;
 use super::picker::{PickLink, post_links};
 use super::theme::Theme;
+use crate::app::{RepostCtx, merge_repost_candidates_with};
 use crate::bsky::{FeedItem, Post, Profile};
 use crate::store::{AuditEvent, State};
 use crate::termtext::{clip, collapse_ws};
@@ -37,7 +38,7 @@ pub const QUOTE_LINES: usize = 2;
 /// Spinner frames (shown while profiles, posts or the timeline load).
 pub const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 /// Recent posts fetched for the author panel.
-pub const RECENT_POSTS: usize = 5;
+pub const RECENT_POSTS: usize = 25;
 /// Gap between the profile and post panels.
 pub const PANEL_GAP: i64 = 4;
 /// Items closer than this to the end of the list trigger loading the next page.
@@ -74,8 +75,24 @@ pub struct CheckOutcome {
     pub gap: bool,
 }
 
+/// Active tab in the feed / review UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabId {
+    /// Your home timeline.
+    Following,
+    /// Repost authors (`feed`) or new followers (`review`).
+    Candidates,
+}
+
+/// Result of loading candidates for the Reposts or New followers tab.
+pub type CandidatesResult = Result<(Vec<Profile>, Option<HashMap<String, RepostCtx>>), String>;
+
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// Candidates (repost authors or new followers) requested with [`Effect::LoadCandidates`].
+    CandidatesLoaded {
+        result: CandidatesResult,
+    },
     /// A timeline page requested with [`Effect::LoadPage`].
     Page {
         id: u64,
@@ -123,6 +140,7 @@ pub enum Msg {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    LoadCandidates,
     LoadPage {
         id: u64,
         cursor: String,
@@ -190,6 +208,19 @@ pub(super) struct Clipped {
 }
 
 pub struct FeedApp {
+    pub title: &'static str,
+    pub cand_label: &'static str,
+    pub tabs: Vec<TabId>,
+    pub tab: usize,
+    pub has_timeline: bool,
+    pub backlog: bool,
+
+    // candidates tab (repost authors or new followers)
+    pub list: Vec<Profile>,
+    pub ctxs: Option<HashMap<String, RepostCtx>>,
+    pub idx: usize,
+    pub loading: bool,
+
     pub theme: Theme,
     pub fancy: bool,
     /// Background check interval; zero turns checking off.
@@ -259,6 +290,7 @@ pub struct FeedApp {
 }
 
 impl FeedApp {
+    /// Creates a `feed` TUI with default `backlog = false`.
     pub fn new(
         theme: Theme,
         refresh: Duration,
@@ -267,7 +299,30 @@ impl FeedApp {
         me_handle: &str,
         state: State,
     ) -> Self {
+        Self::new_feed(theme, refresh, fancy, false, me_did, me_handle, state)
+    }
+
+    /// Creates a multi-tab `feed` TUI (`Following` + `Reposts`).
+    pub fn new_feed(
+        theme: Theme,
+        refresh: Duration,
+        fancy: bool,
+        backlog: bool,
+        me_did: &str,
+        me_handle: &str,
+        state: State,
+    ) -> Self {
         FeedApp {
+            title: "feed",
+            cand_label: "Reposts",
+            tabs: vec![TabId::Following, TabId::Candidates],
+            tab: 0,
+            has_timeline: true,
+            backlog,
+            list: Vec::new(),
+            ctxs: None,
+            idx: 0,
+            loading: true,
             theme,
             fancy,
             refresh,
@@ -313,34 +368,66 @@ impl FeedApp {
         }
     }
 
+    /// Creates a single-tab `review` TUI walking through new followers.
+    pub fn new_review(
+        theme: Theme,
+        backlog: bool,
+        me_did: &str,
+        me_handle: &str,
+        state: State,
+    ) -> Self {
+        let mut app = Self::new_feed(
+            theme,
+            Duration::ZERO,
+            false,
+            backlog,
+            me_did,
+            me_handle,
+            state,
+        );
+        app.title = "review";
+        app.cand_label = "New followers";
+        app.tabs = vec![TabId::Candidates];
+        app.has_timeline = false;
+        app.follow_loading = false;
+        app
+    }
+
+    /// Currently active tab.
+    pub fn active(&self) -> TabId {
+        self.tabs[self.tab]
+    }
+
     fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
 
-    /// Effects to run at startup: load the first timeline page.
+    /// Effects to run at startup: load the first timeline page (feed) and candidates.
     pub fn start(&mut self) -> Vec<Effect> {
-        let id = self.id();
-        self.page_req = Some(id);
-        vec![Effect::LoadPage {
-            id,
-            cursor: String::new(),
-        }]
+        let mut effects = Vec::new();
+        if self.has_timeline {
+            let id = self.id();
+            self.page_req = Some(id);
+            effects.push(Effect::LoadPage {
+                id,
+                cursor: String::new(),
+            });
+        }
+        effects.push(Effect::LoadCandidates);
+        effects
     }
 
     /// Whether a spinner is on screen (so the runtime keeps its timer running).
     pub fn needs_spin(&self) -> bool {
-        if self.follow_loading || self.busy {
+        if self.loading || self.follow_loading || self.busy {
             return true;
         }
-        if let Some(p) = self
-            .items
-            .get(self.cur)
-            .map(|i| &i.author.did)
-            .filter(|_| self.in_post)
+        if (self.active() == TabId::Candidates || self.in_post)
+            && let Some(p) = self.subject()
         {
-            return !matches!(self.profiles.get(p), Some(ProfileSlot::Loaded(_)))
-                || !matches!(self.posts.get(p), Some(PostsSlot::Loaded(_)));
+            return !matches!(self.profiles.get(&p.did), Some(ProfileSlot::Loaded(_)))
+                || !matches!(self.posts.get(&p.did), Some(PostsSlot::Loaded(_)));
         }
         false
     }
@@ -400,11 +487,7 @@ impl FeedApp {
             ]
         };
         items.push("enter/o open link");
-        if self
-            .items
-            .get(self.cur)
-            .is_some_and(|i| !i.post.images.is_empty())
-        {
+        if self.selected().is_some_and(|i| !i.post.images.is_empty()) {
             items.push("i open images");
         }
         items.extend(["R refresh", "F following", "q quit"]);
@@ -484,7 +567,26 @@ impl FeedApp {
     /// The reader is on the first post of Following with nothing open or being written, so
     /// new posts can be added without moving anything they read.
     pub fn reading_top(&self) -> bool {
-        self.cur == 0 && self.list_top == 0 && !self.in_post && !self.composing && !self.busy
+        self.active() == TabId::Following
+            && self.cur == 0
+            && self.list_top == 0
+            && !self.in_post
+            && !self.composing
+            && !self.busy
+    }
+
+    /// The currently selected post (the reposted post on the Reposts tab, or the highlighted
+    /// timeline item on Following).
+    pub fn selected(&self) -> Option<FeedItem> {
+        if self.active() == TabId::Candidates {
+            if self.loading {
+                return None;
+            }
+            let p = self.list.get(self.idx)?;
+            let it = self.ctxs.as_ref()?.get(&p.did)?.item.clone();
+            return (!it.uri.is_empty()).then_some(it);
+        }
+        self.items.get(self.cur).cloned()
     }
 
     // ------------------------------------------------------------------ input
@@ -506,13 +608,21 @@ impl FeedApp {
         (l, w - l - PANEL_GAP, false)
     }
 
-    /// Scrollable lines of the right-hand panel (empty outside the detail view).
+    /// Scrollable lines of the right-hand panel (empty outside detail/candidate views).
     pub fn right_lines(&self, now: Now) -> Vec<PLine> {
-        if self.in_post && self.cur < self.items.len() {
-            let (_, rw, _) = self.panel_widths();
-            return self.post_right(rw, now);
+        let (_, rw, _) = self.panel_widths();
+        match self.active() {
+            TabId::Candidates if !self.loading && self.idx < self.list.len() => {
+                let did = &self.list[self.idx].did;
+                let cur_post = self.ctxs.as_ref().and_then(|c| c.get(did)).map(|r| &r.post);
+                let empty = Post::default();
+                self.recent_lines(did, rw, cur_post.unwrap_or(&empty), now)
+            }
+            TabId::Following if self.in_post && self.cur < self.items.len() => {
+                self.post_right(rw, now)
+            }
+            _ => Vec::new(),
         }
-        Vec::new()
     }
 
     /// Height of the scrollable posts area; when stacked, what remains below the profile.
@@ -532,16 +642,19 @@ impl FeedApp {
         self.scroll = self.scroll.min(max);
     }
 
-    /// Profile and recent posts for the current and next post's author (detail view only).
+    /// Profile and recent posts for the current and next author (candidates tab or detail view).
     pub fn prefetch(&mut self) -> Vec<Effect> {
-        if !self.in_post {
-            return Vec::new();
-        }
+        let dids: Vec<String> = match self.active() {
+            TabId::Candidates => (self.idx..=self.idx + 1)
+                .filter_map(|i| self.list.get(i).map(|p| p.did.clone()))
+                .collect(),
+            TabId::Following if self.in_post => (self.cur..=self.cur + 1)
+                .filter_map(|i| self.items.get(i).map(|it| it.author.did.clone()))
+                .collect(),
+            _ => return Vec::new(),
+        };
         let mut effects = Vec::new();
-        for i in self.cur..=self.cur + 1 {
-            let Some(did) = self.items.get(i).map(|it| it.author.did.clone()) else {
-                break;
-            };
+        for did in dids {
             if self.profiles.contains_key(&did) {
                 continue;
             }
@@ -550,6 +663,20 @@ impl FeedApp {
             effects.push(Effect::FetchProfile { did });
         }
         effects
+    }
+
+    /// Handles `↑`/`↓`/`PgUp`/`PgDn` scrolling for the right panel.
+    fn scroll_keys(&mut self, code: KeyCode, now: Now) -> bool {
+        let page = self.right_avail(now).saturating_sub(2).max(1);
+        match code {
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll += 1,
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            KeyCode::PageDown => self.scroll += page,
+            _ => return false,
+        }
+        self.clamp_scroll(now);
+        true
     }
 
     // ------------------------------------------------------------------ input
@@ -586,36 +713,93 @@ impl FeedApp {
         match key.code {
             KeyCode::Char('u') => return self.unfollow_key(&confirm),
             KeyCode::Char('F') => return self.open_follows(),
-            KeyCode::Char('o') => {
+            KeyCode::Char('o') if self.has_timeline => {
                 self.open_key();
                 return Vec::new();
             }
-            KeyCode::Char('i') => return self.open_images(),
-            KeyCode::Char('R') => {
+            KeyCode::Char('i') if self.has_timeline => return self.open_images(),
+            KeyCode::Char('R') if self.has_timeline => {
                 let mut effects = self.refresh_key(now);
                 effects.extend(self.prefetch());
                 return effects;
             }
+            KeyCode::Tab if self.tabs.len() > 1 => {
+                self.tab = (self.tab + 1) % self.tabs.len();
+                self.scroll = 0;
+                self.status.clear();
+                self.err = None;
+                return self.prefetch();
+            }
             _ => {}
         }
-        let page = self.right_avail(now).saturating_sub(2).max(1);
+        if self.active() == TabId::Candidates {
+            if self.loading {
+                return Vec::new();
+            }
+            let effects = self.cand_key(key.code, now);
+            self.clamp_scroll(now);
+            return effects;
+        }
+        let effects = self.browse_key(key.code, &confirm, now);
+        self.clamp_scroll(now);
+        effects
+    }
+
+    fn cand_key(&mut self, code: KeyCode, now: Now) -> Vec<Effect> {
+        if self.scroll_keys(code, now) {
+            return Vec::new();
+        }
+        let target = match code {
+            KeyCode::Left => Some(self.idx.saturating_sub(1)),
+            KeyCode::Char('h') if !self.has_timeline => Some(self.idx.saturating_sub(1)),
+            KeyCode::Right => Some(self.idx + 1),
+            KeyCode::Char('l') if !self.has_timeline => Some(self.idx + 1),
+            KeyCode::Home => Some(0),
+            KeyCode::End => Some(self.list.len().saturating_sub(1)),
+            _ => None,
+        };
+        if let Some(i) = target {
+            // allow idx == list.len() for the "All caught up" state
+            self.idx = i.min(self.list.len());
+            self.scroll = 0;
+            self.status.clear();
+            self.err = None;
+            return self.prefetch();
+        }
+        match code {
+            KeyCode::Enter if self.has_timeline => {
+                self.open_key();
+                return Vec::new();
+            }
+            KeyCode::Char('U') => return self.undo_key(),
+            KeyCode::Char(c @ ('b' | 'f' | 'k' | 's')) => {
+                let Some(p) = self.subject() else {
+                    return Vec::new();
+                };
+                let decision = match c {
+                    'b' => crate::store::BLOCKED,
+                    'f' => crate::store::FOLLOWED,
+                    'k' => crate::store::KEPT,
+                    _ => crate::store::SKIPPED,
+                };
+                return self.decide_key(p, decision);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn browse_key(&mut self, code: KeyCode, confirm: &str, now: Now) -> Vec<Effect> {
+        if self.in_post && self.scroll_keys(code, now) {
+            return Vec::new();
+        }
         let rows = (self.avail() / (PREVIEW_LINES + 2)).max(1);
         let last = self.items.len().saturating_sub(1);
-        let target = match key.code {
+        let target = match code {
             KeyCode::Up => Some(self.cur.saturating_sub(1)),
             KeyCode::Down => Some(self.cur + 1),
             KeyCode::Home => Some(0),
             KeyCode::End => Some(last),
-            KeyCode::PageUp if self.in_post => {
-                self.scroll = self.scroll.saturating_sub(page);
-                self.clamp_scroll(now);
-                return Vec::new();
-            }
-            KeyCode::PageDown if self.in_post => {
-                self.scroll += page;
-                self.clamp_scroll(now);
-                return Vec::new();
-            }
             KeyCode::PageUp => Some(self.cur.saturating_sub(rows)),
             KeyCode::PageDown => Some(self.cur + rows),
             KeyCode::Left if self.in_post => Some(self.cur.saturating_sub(1)),
@@ -639,7 +823,7 @@ impl FeedApp {
             }
             KeyCode::Char('U') => return self.undo_key(),
             KeyCode::Char(c @ ('b' | 'f' | 'k')) => {
-                let effects = self.decision_key(c, &confirm);
+                let effects = self.decision_key(c, confirm);
                 if !effects.is_empty() {
                     return effects;
                 }
@@ -656,7 +840,6 @@ impl FeedApp {
         }
         let mut effects = self.maybe_load_more();
         effects.extend(self.prefetch());
-        self.clamp_scroll(now);
         effects
     }
 
@@ -752,10 +935,10 @@ impl FeedApp {
 
     /// `o` / Enter: offer the selected post's links.
     fn open_key(&mut self) {
-        let Some(it) = self.items.get(self.cur) else {
+        let Some(it) = self.selected() else {
             return;
         };
-        let links = post_links(it);
+        let links = post_links(&it);
         if links.is_empty() {
             self.status = "nothing to open".into();
             return;
@@ -768,11 +951,7 @@ impl FeedApp {
 
     /// `i`: open the selected post's images in the browser.
     fn open_images(&mut self) -> Vec<Effect> {
-        let urls = self
-            .items
-            .get(self.cur)
-            .map(|it| it.post.images.clone())
-            .unwrap_or_default();
+        let urls = self.selected().map(|it| it.post.images).unwrap_or_default();
         if urls.is_empty() {
             self.status = "this post has no images".into();
             return Vec::new();
@@ -816,7 +995,9 @@ impl FeedApp {
         self.cur = 0;
         self.list_top = 0;
         self.in_post = false;
-        self.scroll = 0;
+        if self.active() == TabId::Following {
+            self.scroll = 0;
+        }
         if !self.new_posts.is_empty() {
             return self.apply_pending(now);
         }
@@ -825,7 +1006,8 @@ impl FeedApp {
 
     /// Fetches the next timeline page when the cursor nears the end.
     fn maybe_load_more(&mut self) -> Vec<Effect> {
-        if self.tl_cursor.is_empty()
+        if !self.has_timeline
+            || self.tl_cursor.is_empty()
             || self.more_busy
             || self.follow_loading
             || self.items.len().saturating_sub(self.cur) > LOAD_MORE_WITHIN
@@ -845,6 +1027,9 @@ impl FeedApp {
 
     /// Starts a read-only check for posts newer than what is shown or pending.
     fn start_check(&mut self, manual: bool) -> Vec<Effect> {
+        if !self.has_timeline {
+            return Vec::new();
+        }
         if self.follow_loading {
             if manual {
                 self.status = "still loading the timeline".into();
@@ -942,6 +1127,17 @@ impl FeedApp {
 
     pub fn on_msg(&mut self, msg: Msg, now: Now) -> Vec<Effect> {
         match msg {
+            Msg::CandidatesLoaded { result } => {
+                self.loading = false;
+                match result {
+                    Ok((list, ctxs)) => {
+                        self.list = list;
+                        self.ctxs = ctxs;
+                    }
+                    Err(e) => self.err = Some(e),
+                }
+                self.prefetch()
+            }
             Msg::Resize(w, h) => {
                 if w != self.width {
                     self.clips.borrow_mut().clear(); // wrapped for the old width
@@ -1107,6 +1303,7 @@ impl FeedApp {
             .into_iter()
             .filter(|it| !have.contains(&it.key()) && seen.insert(it.key()))
             .collect();
+        self.merge_candidates(&fresh);
         fresh.append(&mut self.new_posts);
         self.new_posts = fresh;
         self.new_gap |= outcome.gap;
@@ -1121,6 +1318,24 @@ impl FeedApp {
             return self.apply_pending(now);
         }
         Vec::new()
+    }
+
+    /// Adds authors of newly reposted posts to the Reposts queue at the end, so the
+    /// account being reviewed does not move.
+    fn merge_candidates(&mut self, items: &[FeedItem]) {
+        if self.loading {
+            return;
+        }
+        if let Some(rc) = &mut self.ctxs {
+            merge_repost_candidates_with(
+                &self.me_did,
+                &self.state.entries,
+                &mut self.list,
+                rc,
+                items,
+                self.backlog,
+            );
+        }
     }
 }
 
@@ -1195,6 +1410,12 @@ mod tests {
             },
             Now::current(),
         );
+        a.on_msg(
+            Msg::CandidatesLoaded {
+                result: Ok((Vec::new(), Some(HashMap::new()))),
+            },
+            Now::current(),
+        );
         a
     }
 
@@ -1219,7 +1440,10 @@ mod tests {
     #[test]
     fn initial_load_then_ignores_stale_page() {
         let mut a = app();
-        let Effect::LoadPage { id, cursor } = a.start().remove(0) else {
+        let eff = a.start();
+        assert_eq!(eff.len(), 2);
+        assert_eq!(eff[1], Effect::LoadCandidates);
+        let Effect::LoadPage { id, cursor } = eff[0].clone() else {
             panic!()
         };
         assert_eq!(cursor, "");
@@ -1809,11 +2033,11 @@ mod tests {
         assert_eq!(fetches(&eff), ["did:a0", "did:a1"]);
         assert!(a.needs_spin(), "profile and posts are loading");
         assert!(
-            fetches(&a.on_key(key(KeyCode::Down), now)) == ["did:a2"],
+            fetches(&a.on_key(key(KeyCode::Right), now)) == ["did:a2"],
             "only the new neighbour is fetched"
         );
         assert!(
-            fetches(&a.on_key(key(KeyCode::Up), now)).is_empty(),
+            fetches(&a.on_key(key(KeyCode::Left), now)).is_empty(),
             "already requested"
         );
         a.on_key(key(KeyCode::Esc), now);
@@ -1836,8 +2060,25 @@ mod tests {
         assert_eq!(a.cur, 0);
         a.on_key(key(KeyCode::Left), now);
         assert_eq!(a.cur, 0, "clamped at the first post");
+        // In post view, Up/Down scroll the right panel instead of changing posts.
+        a.height = 12;
+        a.posts.insert(
+            "did:a0".into(),
+            PostsSlot::Loaded(
+                (0..15)
+                    .map(|i| Post {
+                        text: format!("recent post {i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        );
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Down), now);
+        assert_eq!((a.cur, a.scroll), (0, 1));
+        a.on_key(key(KeyCode::Up), now);
+        assert_eq!((a.cur, a.scroll), (0, 0));
+        a.on_key(key(KeyCode::Right), now);
+        a.on_key(key(KeyCode::Right), now);
         assert_eq!(a.cur, 2);
         a.on_key(key(KeyCode::End), now);
         assert_eq!(a.cur, 4);
@@ -1908,7 +2149,7 @@ mod tests {
             !a.profiles.contains_key("did:a1"),
             "removed so it can be requested again"
         );
-        let eff = a.on_key(key(KeyCode::Down), now);
+        let eff = a.on_key(key(KeyCode::Right), now);
         assert_eq!(
             fetches(&eff),
             ["did:a1", "did:a2"],
@@ -2919,6 +3160,384 @@ mod tests {
         assert!(
             a.follows.as_ref().unwrap().accounts.is_empty(),
             "stale result dropped"
+        );
+    }
+
+    // ---------------------------------------------------------------- Phase 5: tabs & review
+
+    fn cand_profile(did: &str, handle: &str) -> Profile {
+        Profile {
+            did: did.into(),
+            handle: handle.into(),
+            display_name: handle.into(),
+            ..Default::default()
+        }
+    }
+
+    fn cand_ctx(did: &str, handle: &str, by: &[&str], images: Vec<&str>) -> RepostCtx {
+        let mut it = FeedItem {
+            uri: format!("at://{did}/app.bsky.feed.post/c1"),
+            author: cand_profile(did, handle),
+            ..Default::default()
+        };
+        it.post.text = format!("reposted from {handle}");
+        it.post.images = images.into_iter().map(String::from).collect();
+        RepostCtx {
+            post: it.post.clone(),
+            item: it,
+            by: by.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn feed_with_cands() -> FeedApp {
+        let mut a = authored(3);
+        let list = vec![
+            cand_profile("did:c0", "c0.test"),
+            cand_profile("did:c1", "c1.test"),
+        ];
+        let mut ctxs = HashMap::new();
+        ctxs.insert(
+            "did:c0".into(),
+            cand_ctx(
+                "did:c0",
+                "c0.test",
+                &["r1.test", "r2.test"],
+                vec!["https://cdn/c0.jpg"],
+            ),
+        );
+        ctxs.insert(
+            "did:c1".into(),
+            cand_ctx("did:c1", "c1.test", &["r3.test"], vec![]),
+        );
+        a.on_msg(
+            Msg::CandidatesLoaded {
+                result: Ok((list, Some(ctxs))),
+            },
+            Now::current(),
+        );
+        a
+    }
+
+    fn review_app(backlog: bool) -> FeedApp {
+        let mut a = FeedApp::new_review(
+            Theme::named("dark", true, true),
+            backlog,
+            "did:me",
+            "me.test",
+            State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.width = 100;
+        a.height = 14;
+        a
+    }
+
+    #[test]
+    fn tab_switching_resets_scroll_clears_messages_and_prefetches_candidates() {
+        let mut a = feed_with_cands();
+        let now = Now::current();
+        a.scroll = 4;
+        a.status = "old status".into();
+        a.err = Some("old error".into());
+        let eff = a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(a.active(), TabId::Candidates);
+        assert_eq!(a.scroll, 0);
+        assert!(a.status.is_empty() && a.err.is_none());
+        assert_eq!(fetches(&eff), ["did:c0", "did:c1"]);
+        assert_eq!(a.subject().unwrap().did, "did:c0");
+        assert!(!a.reading_top(), "not on Following");
+
+        // Switching back to Following preserves cur and returns to timeline.
+        a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(a.active(), TabId::Following);
+        assert_eq!(a.subject().unwrap().did, "did:a0");
+    }
+
+    #[test]
+    fn candidate_navigation_scroll_and_repost_tab_actions() {
+        let mut a = feed_with_cands();
+        a.height = 12;
+        let now = Now::current();
+        a.on_key(key(KeyCode::Tab), now);
+        a.posts.insert(
+            "did:c0".into(),
+            PostsSlot::Loaded(
+                (0..15)
+                    .map(|i| Post {
+                        text: format!("cand post {i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        );
+
+        // h and l do not navigate in feed mode (h is reserved for like).
+        a.on_key(key(KeyCode::Char('l')), now);
+        assert_eq!(a.idx, 0);
+        a.on_key(key(KeyCode::Char('h')), now);
+        assert_eq!(a.idx, 0);
+
+        // Up/Down/PgDn/PgUp scroll the right panel.
+        a.on_key(key(KeyCode::Down), now);
+        assert_eq!(a.scroll, 1);
+        a.on_key(key(KeyCode::PageDown), now);
+        assert!(a.scroll > 1);
+        a.on_key(key(KeyCode::Up), now);
+        a.on_key(key(KeyCode::PageUp), now);
+        assert_eq!(a.scroll, 0);
+
+        // Enter/o opens link picker for the reposted post, i opens images.
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.picking.is_some());
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(a.hint_items().iter().any(|h| h == "i open images"));
+        let eff = a.on_key(key(KeyCode::Char('i')), now);
+        assert_eq!(open_urls(&eff)[0].0, vec!["https://cdn/c0.jpg"]);
+
+        // F opens follows browser for the candidate.
+        let eff = a.on_key(key(KeyCode::Char('F')), now);
+        assert!(matches!(
+            eff.as_slice(),
+            [Effect::LoadFollows { actor, .. }] if actor == "did:c0"
+        ));
+        a.on_key(key(KeyCode::Esc), now);
+
+        // R starts a check without wiping Reposts tab scroll.
+        a.scroll = 3;
+        let eff = a.on_key(key(KeyCode::Char('R')), now);
+        assert!(matches!(
+            eff.as_slice(),
+            [Effect::Check { manual: true, .. }]
+        ));
+        assert_eq!(a.scroll, 3);
+
+        // Left/Right/Home/End step through candidates, including idx == list.len() caught-up.
+        a.on_key(key(KeyCode::Right), now);
+        assert_eq!((a.idx, a.scroll), (1, 0));
+        a.on_key(key(KeyCode::Right), now);
+        assert_eq!(a.idx, 2, "allows caught-up index past last candidate");
+        assert!(a.subject().is_none());
+        a.on_key(key(KeyCode::Left), now);
+        assert_eq!(a.idx, 1);
+        a.on_key(key(KeyCode::Home), now);
+        assert_eq!(a.idx, 0);
+        a.on_key(key(KeyCode::End), now);
+        assert_eq!(a.idx, 1);
+    }
+
+    #[test]
+    fn candidate_decisions_skip_auto_advance_and_tab_scoped_undo() {
+        let mut a = feed_with_cands();
+        let now = Now::current();
+
+        // Make a decision on Following first.
+        let f_req = act_req(&a.on_key(key(KeyCode::Char('k')), now));
+        a.on_msg(Msg::Act(Box::new(ok_msg(&f_req, ""))), now);
+        assert_eq!(a.state.decision("did:a0"), "kept");
+
+        // Switch to Reposts and skip candidate 0.
+        a.on_key(key(KeyCode::Tab), now);
+        let req = act_req(&a.on_key(key(KeyCode::Char('s')), now));
+        let ActRequest::Decide { entry, .. } = &req else {
+            panic!("{req:?}")
+        };
+        assert_eq!(entry.tab, TabId::Candidates);
+        assert_eq!(entry.decision, "skipped");
+        let eff = a.on_msg(Msg::Act(Box::new(ok_msg(&req, ""))), now);
+        assert_eq!(a.idx, 1, "advances after candidate decision");
+        assert_eq!(a.state.decision("did:c0"), "skipped");
+        let ev = &audits(&eff)[0];
+        assert_eq!(
+            (ev.action.as_str(), ev.source.as_str(), ev.via.as_str()),
+            ("skip", "tui:reposts", "r1.test, r2.test")
+        );
+
+        // Unfollow clears viewer.following on candidate list profiles too.
+        a.list[1].viewer.following = "at://did:me/app.bsky.graph.follow/fc1".into();
+        a.on_key(key(KeyCode::Char('u')), now);
+        let ureq = act_req(&a.on_key(key(KeyCode::Char('u')), now));
+        a.on_msg(Msg::Act(Box::new(ok_msg(&ureq, ""))), now);
+        assert!(a.list[1].viewer.following.is_empty());
+
+        // Block candidate 1 (idx advances to 2).
+        let breq = act_req(&a.on_key(key(KeyCode::Char('b')), now));
+        a.on_msg(
+            Msg::Act(Box::new(ok_msg(
+                &breq,
+                "at://did:me/app.bsky.graph.block/bc1",
+            ))),
+            now,
+        );
+        assert_eq!(a.idx, 2);
+
+        // Undo on Following only undoes the Following decision, not the Reposts block.
+        a.on_key(key(KeyCode::Tab), now);
+        let uf_req = act_req(&a.on_key(key(KeyCode::Char('U')), now));
+        let ActRequest::Undo(ue) = &uf_req else {
+            panic!("{uf_req:?}")
+        };
+        assert_eq!(ue.profile.did, "did:a0");
+        a.on_msg(Msg::Act(Box::new(ok_msg(&uf_req, ""))), now);
+        assert_eq!(a.state.decision("did:c1"), "blocked");
+        assert!(a.on_key(key(KeyCode::Char('U')), now).is_empty());
+        assert_eq!(a.status, "nothing to undo");
+
+        // Undo on Reposts restores idx to the undone candidate.
+        a.on_key(key(KeyCode::Tab), now);
+        let uc_req = act_req(&a.on_key(key(KeyCode::Char('U')), now));
+        let ActRequest::Undo(ue) = &uc_req else {
+            panic!("{uc_req:?}")
+        };
+        assert_eq!(ue.profile.did, "did:c1");
+        a.on_msg(Msg::Act(Box::new(ok_msg(&uc_req, ""))), now);
+        assert_eq!(a.idx, 1);
+        assert!(a.state.decision("did:c1").is_empty());
+    }
+
+    #[test]
+    fn candidate_pending_save_recovers_without_second_mutation_and_advances() {
+        let mut a = feed_with_cands();
+        let now = Now::current();
+        a.on_key(key(KeyCode::Tab), now);
+        let tmp = break_saves(&a);
+        let req = act_req(&a.on_key(key(KeyCode::Char('b')), now));
+        a.on_msg(
+            Msg::Act(Box::new(ok_msg(
+                &req,
+                "at://did:me/app.bsky.graph.block/cand0",
+            ))),
+            now,
+        );
+        assert!(a.pending.is_some());
+        assert_eq!(a.idx, 0, "does not advance until saved");
+        assert!(a.on_key(key(KeyCode::Tab), now).is_empty());
+        assert_eq!(a.active(), TabId::Candidates);
+        assert!(a.on_key(key(KeyCode::Right), now).is_empty());
+        assert!(a.on_key(key(KeyCode::Char('q')), now).is_empty());
+
+        std::fs::remove_dir(&tmp).unwrap();
+        let eff = a.on_key(key(KeyCode::Char('r')), now);
+        assert!(eff.iter().all(|e| !matches!(e, Effect::Act(_))));
+        assert!(a.pending.is_none());
+        assert_eq!(a.idx, 1);
+        assert_eq!(feed_state(&a).decision("did:c0"), "blocked");
+    }
+
+    #[test]
+    fn refresh_merges_new_repost_candidates_without_moving_idx() {
+        let mut a = feed_with_cands();
+        let now = Now::current();
+        a.on_key(key(KeyCode::Tab), now);
+        a.on_key(key(KeyCode::Right), now);
+        assert_eq!(a.idx, 1);
+        a.state
+            .entries
+            .insert("did:skip".into(), Entry::now("skip.test", "skipped"));
+
+        let mut dup = item("r-c0", "r4.test");
+        dup.author = cand_profile("did:c0", "c0.test");
+        let mut fresh_cand = item("r-c2", "r5.test");
+        fresh_cand.author = cand_profile("did:c2", "c2.test");
+        let mut skipped = item("r-skip", "r6.test");
+        skipped.author = cand_profile("did:skip", "skip.test");
+        let mut orig = item("orig", "");
+        orig.author = cand_profile("did:orig", "orig.test");
+
+        let id = check_id(&a.on_msg(Msg::RefreshTick, now));
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(CheckOutcome {
+                    items: vec![dup, fresh_cand, skipped, orig],
+                    gap: false,
+                }),
+            },
+            now,
+        );
+        assert_eq!(a.idx, 1, "selection index stays put");
+        assert_eq!(
+            a.list.iter().map(|p| p.did.as_str()).collect::<Vec<_>>(),
+            ["did:c0", "did:c1", "did:c2"]
+        );
+        let ctxs = a.ctxs.as_ref().unwrap();
+        assert_eq!(ctxs["did:c0"].by, ["r1.test", "r2.test", "r4.test"]);
+        assert_eq!(ctxs["did:c2"].by, ["r5.test"]);
+
+        // Backlog mode includes skipped authors on refresh.
+        a.backlog = true;
+        let mut skipped2 = item("r-skip2", "r6.test");
+        skipped2.author = cand_profile("did:skip", "skip.test");
+        let id = check_id(&a.on_msg(Msg::RefreshTick, now));
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(CheckOutcome {
+                    items: vec![skipped2],
+                    gap: false,
+                }),
+            },
+            now,
+        );
+        assert_eq!(
+            a.list.iter().map(|p| p.did.as_str()).collect::<Vec<_>>(),
+            ["did:c0", "did:c1", "did:c2", "did:skip"]
+        );
+
+        // When ctxs is None (review mode) or loading is true, merging is a no-op.
+        a.loading = true;
+        let mut ignored = item("r-ign", "r7.test");
+        ignored.author = cand_profile("did:ign", "ign.test");
+        a.merge_candidates(&[ignored]);
+        assert!(!a.list.iter().any(|p| p.did == "did:ign"));
+    }
+
+    #[test]
+    fn review_mode_startup_keys_and_audit_source() {
+        let mut a = review_app(false);
+        let now = Now::current();
+        assert_eq!(a.title, "review");
+        assert_eq!(a.cand_label, "New followers");
+        assert!(!a.has_timeline);
+        assert!(!a.reading_top());
+        assert_eq!(a.start(), [Effect::LoadCandidates]);
+
+        a.on_msg(
+            Msg::CandidatesLoaded {
+                result: Ok((
+                    vec![
+                        cand_profile("did:f0", "f0.test"),
+                        cand_profile("did:f1", "f1.test"),
+                    ],
+                    None,
+                )),
+            },
+            now,
+        );
+        assert!(!a.loading);
+        assert!(a.on_key(key(KeyCode::Tab), now).is_empty());
+        assert_eq!(a.active(), TabId::Candidates);
+        // Feed-only keys do nothing in review mode.
+        assert!(a.on_key(key(KeyCode::Char('o')), now).is_empty());
+        assert!(a.picking.is_none());
+        assert!(a.on_key(key(KeyCode::Char('i')), now).is_empty());
+        assert!(a.on_key(key(KeyCode::Char('R')), now).is_empty());
+        assert!(a.on_key(key(KeyCode::Enter), now).is_empty());
+
+        // h and l navigate in review mode.
+        a.on_key(key(KeyCode::Char('l')), now);
+        assert_eq!(a.idx, 1);
+        a.on_key(key(KeyCode::Char('h')), now);
+        assert_eq!(a.idx, 0);
+
+        // Audit source is tui:review and via is empty.
+        let req = act_req(&a.on_key(key(KeyCode::Char('k')), now));
+        let eff = a.on_msg(Msg::Act(Box::new(ok_msg(&req, ""))), now);
+        assert_eq!(a.idx, 1);
+        let ev = &audits(&eff)[0];
+        assert_eq!(
+            (ev.action.as_str(), ev.source.as_str(), ev.via.as_str()),
+            ("keep", "tui:review", "")
         );
     }
 }

@@ -1,9 +1,9 @@
 //! Logic shared by the TUI and the subcommands: which repost authors still need a decision.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::bsky::{Client, Error, FeedItem, Post, Profile};
-use crate::store::{self, Audit, State};
+use crate::store::{self, Audit, Entry, State};
 
 /// A logged-in client with the local decisions it works against.
 pub struct App {
@@ -42,16 +42,7 @@ impl App {
     /// Whether `p` is someone you don't follow, haven't blocked, and have no recorded
     /// decision for (skipped ones count when `backlog` is true).
     pub fn is_new(&self, p: &Profile, backlog: bool) -> bool {
-        if !p.viewer.following.is_empty()
-            || !p.viewer.blocking.is_empty()
-            || p.did == self.client.did
-        {
-            return false;
-        }
-        match self.state.entries.get(&p.did) {
-            None => true,
-            Some(e) => backlog && e.decision == store::SKIPPED,
-        }
+        is_new_entry(&self.client.did, &self.state.entries, p, backlog)
     }
 
     /// Adds the authors of reposts in `items` that are new to you to `list` (each once,
@@ -64,27 +55,14 @@ impl App {
         items: &[FeedItem],
         backlog: bool,
     ) {
-        for it in items {
-            if it.by.is_empty() || !self.is_new(&it.author, backlog) {
-                continue;
-            }
-            let cur = rc.entry(it.author.did.clone()).or_insert_with(|| {
-                list.push(it.author.clone());
-                let mut post = it.post.clone();
-                post.repost = false; // shown as the original post, under "Reposted by"
-                let mut item = it.clone();
-                item.by.clear();
-                item.post.repost = false;
-                RepostCtx {
-                    post,
-                    item,
-                    by: Vec::new(),
-                }
-            });
-            if !cur.by.contains(&it.by) {
-                cur.by.push(it.by.clone());
-            }
-        }
+        merge_repost_candidates_with(
+            &self.client.did,
+            &self.state.entries,
+            list,
+            rc,
+            items,
+            backlog,
+        );
     }
 
     /// The original authors of reposts in your timeline that are new to you, in order of
@@ -94,7 +72,7 @@ impl App {
         pages: usize,
         backlog: bool,
     ) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
-        self.feed_candidates_inner(pages, backlog, None).await
+        feed_candidates_inner(&self.client, &self.state.entries, pages, backlog, None).await
     }
 
     /// Like [`App::feed_candidates`], reusing an already-fetched first timeline page (and
@@ -106,32 +84,104 @@ impl App {
         pages: usize,
         backlog: bool,
     ) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
-        self.feed_candidates_inner(pages, backlog, Some((first, next)))
-            .await
+        feed_candidates_from_client(
+            &self.client,
+            &self.state.entries,
+            first,
+            next,
+            pages,
+            backlog,
+        )
+        .await
     }
+}
 
-    async fn feed_candidates_inner(
-        &self,
-        pages: usize,
-        backlog: bool,
-        mut first: Option<(Vec<FeedItem>, String)>,
-    ) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
-        let mut list = Vec::new();
-        let mut rc: HashMap<String, RepostCtx> = HashMap::new();
-        let mut cursor = String::new();
-        for _ in 0..pages.max(1) {
-            let (items, next) = match first.take() {
-                Some(page) => page,
-                None => self.client.get_timeline(&cursor, 100).await?,
-            };
-            self.merge_repost_candidates(&mut list, &mut rc, &items, backlog);
-            if next.is_empty() || items.is_empty() {
-                break;
-            }
-            cursor = next;
-        }
-        Ok((list, rc))
+/// Whether `p` is someone you don't follow, haven't blocked, and have no recorded decision
+/// for (skipped ones count when `backlog` is true).
+pub fn is_new_entry(
+    me_did: &str,
+    entries: &BTreeMap<String, Entry>,
+    p: &Profile,
+    backlog: bool,
+) -> bool {
+    if !p.viewer.following.is_empty() || !p.viewer.blocking.is_empty() || p.did == me_did {
+        return false;
     }
+    match entries.get(&p.did) {
+        None => true,
+        Some(e) => backlog && e.decision == store::SKIPPED,
+    }
+}
+
+/// Adds the authors of reposts in `items` that are new to you to `list` (each once,
+/// appended at the end so an account being reviewed does not move) and records in `rc`
+/// who reposted them, in first-seen order.
+pub fn merge_repost_candidates_with(
+    me_did: &str,
+    entries: &BTreeMap<String, Entry>,
+    list: &mut Vec<Profile>,
+    rc: &mut HashMap<String, RepostCtx>,
+    items: &[FeedItem],
+    backlog: bool,
+) {
+    for it in items {
+        if it.by.is_empty() || !is_new_entry(me_did, entries, &it.author, backlog) {
+            continue;
+        }
+        let cur = rc.entry(it.author.did.clone()).or_insert_with(|| {
+            list.push(it.author.clone());
+            let mut post = it.post.clone();
+            post.repost = false; // shown as the original post, under "Reposted by"
+            let mut item = it.clone();
+            item.by.clear();
+            item.post.repost = false;
+            RepostCtx {
+                post,
+                item,
+                by: Vec::new(),
+            }
+        });
+        if !cur.by.contains(&it.by) {
+            cur.by.push(it.by.clone());
+        }
+    }
+}
+
+/// Like [`App::feed_candidates_from`], operating directly on a client and a snapshot of
+/// saved entries so async TUI tasks do not need to borrow `App`.
+pub async fn feed_candidates_from_client(
+    client: &Client,
+    entries: &BTreeMap<String, Entry>,
+    first: Vec<FeedItem>,
+    next: String,
+    pages: usize,
+    backlog: bool,
+) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
+    feed_candidates_inner(client, entries, pages, backlog, Some((first, next))).await
+}
+
+async fn feed_candidates_inner(
+    client: &Client,
+    entries: &BTreeMap<String, Entry>,
+    pages: usize,
+    backlog: bool,
+    mut first: Option<(Vec<FeedItem>, String)>,
+) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
+    let mut list = Vec::new();
+    let mut rc: HashMap<String, RepostCtx> = HashMap::new();
+    let mut cursor = String::new();
+    for _ in 0..pages.max(1) {
+        let (items, next) = match first.take() {
+            Some(page) => page,
+            None => client.get_timeline(&cursor, 100).await?,
+        };
+        merge_repost_candidates_with(&client.did, entries, &mut list, &mut rc, &items, backlog);
+        if next.is_empty() || items.is_empty() {
+            break;
+        }
+        cursor = next;
+    }
+    Ok((list, rc))
 }
 
 /// Whether a decision leaves a record on your account (so that changing it later means

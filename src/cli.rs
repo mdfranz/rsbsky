@@ -417,6 +417,8 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                 theme: name,
                 refresh: a.refresh,
                 fancy: a.fancy || env_on("BSKYBAN_FANCY"),
+                pages: a.pages as usize,
+                backlog: a.backlog,
             };
             tui::run_feed(app, opts)
                 .await
