@@ -7,7 +7,7 @@
 //! frame by `links.rs` after drawing.
 
 use chrono::DateTime;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
 use super::feed::{FeedApp, Now, ProfileSlot, TabId};
@@ -164,12 +164,18 @@ impl FeedApp {
 
     /// Engagement counts and a link to the post on bsky.app. When that does not fit in
     /// `avail` columns the link moves to a line of its own instead of running off the panel.
-    pub fn stats_lines(&self, it: &FeedItem, avail: usize) -> Vec<PLine> {
+    pub fn stats_lines(&self, it: &FeedItem, avail: usize, now: Now) -> Vec<PLine> {
         let th = &self.theme;
         let s = it.stats;
         let mut line = PLine::default();
         if it.like.is_empty() {
             line.push(count(s.likes, "like"), th.dim_style());
+        } else if let Some(c) = self.like_pulse_color(&it.uri, now) {
+            line.push("♥", Style::new().fg(c).add_modifier(Modifier::BOLD));
+            line.push(
+                format!(" {} (you liked this)", count(s.likes, "like")),
+                th.err_style(),
+            );
         } else {
             line.push(
                 format!("♥ {} (you liked this)", count(s.likes, "like")),
@@ -253,7 +259,7 @@ impl FeedApp {
             lines.push(l);
         }
         if !it.uri.is_empty() {
-            for mut l in self.stats_lines(it, (cw - 2).max(10) as usize) {
+            for mut l in self.stats_lines(it, (cw - 2).max(10) as usize, now) {
                 l.prepend("┃ ", th.accent_style());
                 lines.push(l);
             }

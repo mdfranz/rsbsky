@@ -473,6 +473,11 @@ impl FeedApp {
                 set_like(x);
             }
         }
+        if msg.unlike {
+            self.like_pulses.remove(&it.uri);
+        } else if self.motion && self.theme.color {
+            self.like_pulses.insert(it.uri.clone(), now.mono);
+        }
         self.set_status(
             if msg.unlike {
                 "removed your like"
@@ -484,6 +489,8 @@ impl FeedApp {
         let mut effects = vec![Effect::Audit(Box::new(ev))];
         if self.quitting {
             effects.push(Effect::Quit);
+        } else {
+            effects.extend(self.schedule_anim());
         }
         effects
     }
@@ -546,6 +553,7 @@ impl FeedApp {
         self.new_posts.retain(|x| x.uri != it.uri);
         let prefix = format!("{}|", it.uri);
         self.fresh.retain(|k, _| !k.starts_with(&prefix));
+        self.like_pulses.remove(&it.uri);
         self.cur = self
             .cur
             .saturating_sub(removed_before)

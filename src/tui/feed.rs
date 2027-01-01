@@ -30,6 +30,8 @@ pub const PAGE_SIZE: usize = 50;
 pub const CHECK_PAGES: usize = 4;
 /// How long a newly inserted post stays highlighted in fancy mode.
 pub const FRESH_FOR: Duration = Duration::from_secs(2);
+/// How long a freshly liked post's heart pulses bright before settling to its normal colour.
+pub const LIKE_PULSE_FOR: Duration = Duration::from_millis(300);
 /// Redraw interval while a highlight fades.
 pub const ANIM_TICK: Duration = Duration::from_millis(80);
 /// How long a transient status message stays at full brightness before dimming (or clearing when motion is off).
@@ -321,6 +323,8 @@ pub struct FeedApp {
     /// The last background check failed.
     pub refresh_err: Option<String>,
     pub fresh: HashMap<String, Instant>,
+    /// Post URIs whose like heart is currently pulsing bright.
+    pub like_pulses: HashMap<String, Instant>,
     pub animating: bool,
 
     // States that block automatic insertion once later phases add them (detail view,
@@ -430,6 +434,7 @@ impl FeedApp {
             apply_when_done: false,
             refresh_err: None,
             fresh: HashMap::new(),
+            like_pulses: HashMap::new(),
             animating: false,
             in_post: false,
             composing: false,
@@ -1450,12 +1455,28 @@ impl FeedApp {
         effects
     }
 
-    fn schedule_anim(&mut self) -> Vec<Effect> {
-        if !self.motion || self.fresh.is_empty() || self.animating {
+    pub(super) fn schedule_anim(&mut self) -> Vec<Effect> {
+        if !self.motion || (self.fresh.is_empty() && self.like_pulses.is_empty()) || self.animating
+        {
             return Vec::new();
         }
         self.animating = true;
         vec![Effect::ScheduleAnim]
+    }
+
+    /// Bright highlight colour for a freshly liked post's `♥`, or `None` once settled.
+    pub fn like_pulse_color(&self, uri: &str, now: Now) -> Option<ratatui::style::Color> {
+        if !self.motion || !self.theme.color || self.theme.like_pulse.is_empty() {
+            return None;
+        }
+        let t = self.like_pulses.get(uri)?;
+        let age = now.mono.saturating_duration_since(*t);
+        if age >= LIKE_PULSE_FOR {
+            return None;
+        }
+        let n = self.theme.like_pulse.len();
+        let i = ((age.as_millis() * n as u128) / LIKE_PULSE_FOR.as_millis()) as usize;
+        Some(self.theme.like_pulse[i.min(n - 1)])
     }
 
     /// Highlight style for a post inserted at `t`, or `None` once it has faded.
@@ -1523,6 +1544,8 @@ impl FeedApp {
                 self.animating = false;
                 self.fresh
                     .retain(|_, t| now.mono.saturating_duration_since(*t) < FRESH_FOR);
+                self.like_pulses
+                    .retain(|_, t| now.mono.saturating_duration_since(*t) < LIKE_PULSE_FOR);
                 self.schedule_anim()
             }
             Msg::StatusTick => {
@@ -5000,5 +5023,108 @@ mod tests {
         assert_eq!(a.next_status_at(t0), None);
         a.on_msg(Msg::StatusTick, t60);
         assert_eq!(a.status, "finishing action before quitting…");
+    }
+
+    #[test]
+    fn like_pulse_steps_and_stops_timer_on_success_only() {
+        let mut a = loaded(2);
+        let t0 = Now::current();
+        let target = a.items[0].clone();
+
+        // Already-liked post loaded from a page does not pulse.
+        let mut preliked = item("pre", "");
+        preliked.like = "at://did:me/app.bsky.feed.like/existing".into();
+        a.items.push(preliked.clone());
+        assert_eq!(a.like_pulse_color(&preliked.uri, t0), None);
+        assert!(a.like_pulses.is_empty());
+
+        // Failed like does not pulse.
+        let eff = a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: target.clone(),
+                like: String::new(),
+                unlike: false,
+                err: Some("boom".into()),
+            })),
+            t0,
+        );
+        assert!(a.like_pulses.is_empty());
+        assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+
+        // Successful like starts pulse and schedules animation timer.
+        let eff = a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: target.clone(),
+                like: "at://did:me/app.bsky.feed.like/new1".into(),
+                unlike: false,
+                err: None,
+            })),
+            t0,
+        );
+        assert!(a.animating);
+        assert!(eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+        assert_eq!(
+            a.like_pulse_color(&target.uri, t0),
+            Some(a.theme.like_pulse[0])
+        );
+        assert_eq!(
+            a.like_pulse_color(&target.uri, t0.plus(Duration::from_millis(100))),
+            Some(a.theme.like_pulse[1])
+        );
+        assert_eq!(
+            a.like_pulse_color(&target.uri, t0.plus(Duration::from_millis(200))),
+            Some(a.theme.like_pulse[2])
+        );
+
+        // Mid-pulse AnimTick keeps timer running.
+        let eff = a.on_msg(Msg::AnimTick, t0.plus(Duration::from_millis(160)));
+        assert_eq!(eff, [Effect::ScheduleAnim]);
+        assert!(a.animating);
+
+        // End of pulse clears state and stops the timer.
+        let t_end = t0.plus(LIKE_PULSE_FOR);
+        let eff = a.on_msg(Msg::AnimTick, t_end);
+        assert!(eff.is_empty());
+        assert!(!a.animating);
+        assert!(a.like_pulses.is_empty());
+        assert_eq!(a.like_pulse_color(&target.uri, t_end), None);
+
+        // Unlike never pulses and cancels any active pulse.
+        a.like_pulses.insert(target.uri.clone(), t_end.mono);
+        let eff = a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: a.items[0].clone(),
+                like: String::new(),
+                unlike: true,
+                err: None,
+            })),
+            t_end,
+        );
+        assert!(a.like_pulses.is_empty());
+        assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+    }
+
+    #[test]
+    fn like_pulse_disabled_by_motion_off_and_no_color() {
+        let t0 = Now::current();
+        for (motion, color) in [(false, true), (true, false)] {
+            let mut a = loaded(1);
+            a.motion = motion;
+            a.theme = Theme::named("dark", true, color);
+            let target = a.items[0].clone();
+            let eff = a.on_msg(
+                Msg::Liked(Box::new(LikedMsg {
+                    item: target.clone(),
+                    like: "at://did:me/app.bsky.feed.like/l1".into(),
+                    unlike: false,
+                    err: None,
+                })),
+                t0,
+            );
+            assert!(a.like_pulses.is_empty(), "motion={motion} color={color}");
+            assert!(!a.animating, "motion={motion} color={color}");
+            assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+            assert_eq!(a.like_pulse_color(&target.uri, t0), None);
+        }
     }
 }
