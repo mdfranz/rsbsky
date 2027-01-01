@@ -161,6 +161,9 @@ pub struct PostsArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct TimelineArgs {
+    /// Fetch posts from specific account(s) (handle or DID; repeatable)
+    #[arg(long)]
+    pub author: Vec<String>,
     /// Only items newer than this (e.g. 12h, 24h, 7d, or RFC 3339 timestamp)
     #[arg(long)]
     pub since: Option<String>,
@@ -878,11 +881,14 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
     // TUI-style commands validate their options before credentials are looked at.
     let now = Utc::now();
     let mut timeline_cutoff = None;
+    let mut timeline_authors = Vec::new();
     match &cmd {
         Cmd::Feed(a) => check_theme(a.theme.as_deref(), theme_default, a.list)?,
         Cmd::Posts(a) => check_theme(a.theme.as_deref(), theme_default, a.list || a.json)?,
         Cmd::Review(a) => check_theme(a.theme.as_deref(), theme_default, false)?,
         Cmd::Timeline(a) => {
+            timeline_authors =
+                commands::normalize_timeline_authors(&a.author).map_err(CliError::Usage)?;
             if let Some(s) = a.since.as_deref().filter(|s| !s.is_empty()) {
                 timeline_cutoff =
                     Some(commands::parse_since_cutoff(s, now).map_err(CliError::Usage)?);
@@ -983,6 +989,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
         }
         Cmd::Timeline(a) => {
             let opts = commands::TimelineOpts {
+                authors: timeline_authors,
                 since: timeline_cutoff,
                 max_items: a.n.or_else(|| timeline_cutoff.is_none().then_some(50)),
                 json: a.json,
@@ -1387,6 +1394,7 @@ mod tests {
         let Some(Cmd::Timeline(a)) = c.command else {
             panic!("expected timeline command");
         };
+        assert!(a.author.is_empty());
         assert!(a.since.is_none());
         assert!(a.n.is_none());
         assert!(!a.json && !a.no_reposts && !a.no_replies);
@@ -1394,6 +1402,10 @@ mod tests {
         let c = Cli::try_parse_from([
             "rsbsky",
             "timeline",
+            "--author",
+            "@alice.test",
+            "--author",
+            "did:plc:bob",
             "--since",
             "24h",
             "-n",
@@ -1406,6 +1418,7 @@ mod tests {
         let Some(Cmd::Timeline(a)) = c.command else {
             panic!("expected timeline command");
         };
+        assert_eq!(a.author, ["@alice.test", "did:plc:bob"]);
         assert_eq!(a.since.as_deref(), Some("24h"));
         assert_eq!(a.n, Some(15));
         assert!(a.json && a.no_reposts && a.no_replies);

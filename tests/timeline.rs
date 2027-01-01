@@ -541,3 +541,303 @@ async fn timeline_validates_since_before_login_and_ignores_theme() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
 }
+
+#[tokio::test]
+async fn timeline_author_fetches_author_feed_with_filters_and_since() {
+    let server = MockServer::start().await;
+    mock_login(&server, 3).await;
+
+    let now = Utc::now();
+    let recent_post = (now - Duration::hours(1)).to_rfc3339();
+    let recent_repost = (now - Duration::hours(2)).to_rfc3339();
+    let recent_reply = (now - Duration::hours(3)).to_rfc3339();
+    let old_post = (now - Duration::hours(48)).to_rfc3339();
+
+    let page1 = json!({
+        "cursor": "p2",
+        "feed": [
+            {
+                "post": {
+                    "uri": "at://did:alice/app.bsky.feed.post/pinned",
+                    "cid": "cpin",
+                    "author": {"did": "did:alice", "handle": "alice.test"},
+                    "record": {"text": "old pinned post", "createdAt": old_post}
+                },
+                "reason": {
+                    "$type": "app.bsky.feed.defs#reasonPin"
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:alice/app.bsky.feed.post/orig",
+                    "cid": "c1",
+                    "author": {"did": "did:alice", "handle": "alice.test"},
+                    "record": {"text": "fresh post", "createdAt": recent_post}
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:other/app.bsky.feed.post/rep",
+                    "cid": "c2",
+                    "author": {"did": "did:other", "handle": "other.test"},
+                    "record": {"text": "old reposted", "createdAt": old_post}
+                },
+                "reason": {
+                    "$type": "app.bsky.feed.defs#reasonRepost",
+                    "by": {"did": "did:alice", "handle": "alice.test"},
+                    "indexedAt": recent_repost
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:alice/app.bsky.feed.post/reply",
+                    "cid": "c3",
+                    "author": {"did": "did:alice", "handle": "alice.test"},
+                    "record": {
+                        "text": "a reply",
+                        "createdAt": recent_reply,
+                        "reply": {
+                            "root": {"uri": "at://did:other/app.bsky.feed.post/root", "cid": "cr"},
+                            "parent": {"uri": "at://did:other/app.bsky.feed.post/root", "cid": "cr"}
+                        }
+                    }
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:alice/app.bsky.feed.post/old",
+                    "cid": "c4",
+                    "author": {"did": "did:alice", "handle": "alice.test"},
+                    "record": {"text": "too old", "createdAt": old_post}
+                }
+            }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("actor", "alice.test"))
+        .and(query_param("filter", "posts_with_replies"))
+        .and(query_param("limit", "100"))
+        .and(query_param_is_missing("cursor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page1))
+        .expect(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("cursor", "p2"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getTimeline"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Pinned old post is skipped without stopping before the newer posts; tail stops before p2.
+    let (out, _, _) = run_cli(
+        &server.uri(),
+        &[
+            "timeline",
+            "--author",
+            "@alice.test",
+            "--since",
+            "24h",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    let rows = parse_jsonl(&out.stdout);
+    let uris: Vec<&str> = rows.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert_eq!(
+        uris,
+        [
+            "at://did:alice/app.bsky.feed.post/orig",
+            "at://did:other/app.bsky.feed.post/rep",
+            "at://did:alice/app.bsky.feed.post/reply",
+        ]
+    );
+    assert_eq!(rows[1]["repostedBy"], "alice.test");
+    assert_eq!(rows[1]["repostedAt"], recent_repost);
+
+    // --no-reposts excludes reposted items.
+    let (out, _, _) = run_cli(
+        &server.uri(),
+        &[
+            "timeline",
+            "--author",
+            "alice.test",
+            "--since",
+            "24h",
+            "--no-reposts",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let uris: Vec<String> = parse_jsonl(&out.stdout)
+        .into_iter()
+        .map(|r| r["uri"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "at://did:alice/app.bsky.feed.post/orig",
+            "at://did:alice/app.bsky.feed.post/reply",
+        ]
+    );
+
+    // --no-replies excludes replies.
+    let (out, _, _) = run_cli(
+        &server.uri(),
+        &[
+            "timeline",
+            "--author",
+            "alice.test",
+            "--since",
+            "24h",
+            "--no-replies",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let uris: Vec<String> = parse_jsonl(&out.stdout)
+        .into_iter()
+        .map(|r| r["uri"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "at://did:alice/app.bsky.feed.post/orig",
+            "at://did:other/app.bsky.feed.post/rep",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn timeline_multiple_authors_merges_newest_first_dedups_and_caps_count() {
+    let server = MockServer::start().await;
+    mock_login(&server, 1).await;
+
+    let alice_feed = json!({
+        "feed": [
+            {
+                "post": {
+                    "uri": "at://did:alice/app.bsky.feed.post/a1",
+                    "cid": "ca1",
+                    "author": {"did": "did:alice", "handle": "alice.test"},
+                    "record": {"text": "alice newest", "createdAt": "2027-01-01T12:00:00Z"}
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:alice/app.bsky.feed.post/a2",
+                    "cid": "ca2",
+                    "author": {"did": "did:alice", "handle": "alice.test"},
+                    "record": {"text": "alice older", "createdAt": "2027-01-01T09:00:00Z"}
+                }
+            }
+        ]
+    });
+    let bob_feed = json!({
+        "feed": [
+            {
+                "post": {
+                    "uri": "at://did:orig/app.bsky.feed.post/b1",
+                    "cid": "cb1",
+                    "author": {"did": "did:orig", "handle": "orig.test"},
+                    "record": {"text": "bob repost", "createdAt": "2026-12-01T00:00:00Z"}
+                },
+                "reason": {
+                    "$type": "app.bsky.feed.defs#reasonRepost",
+                    "by": {"did": "did:bob", "handle": "bob.test"},
+                    "indexedAt": "2027-01-01T11:00:00Z"
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:bob/app.bsky.feed.post/b2",
+                    "cid": "cb2",
+                    "author": {"did": "did:bob", "handle": "bob.test"},
+                    "record": {"text": "bob older", "createdAt": "2027-01-01T10:00:00Z"}
+                }
+            }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("actor", "alice.test"))
+        .and(query_param("filter", "posts_with_replies"))
+        .and(query_param("limit", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(alice_feed))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("actor", "bob.test"))
+        .and(query_param("filter", "posts_with_replies"))
+        .and(query_param("limit", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(bob_feed))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (out, _, _) = run_cli(
+        &server.uri(),
+        &[
+            "timeline",
+            "--author",
+            "@alice.test",
+            "--author",
+            "bob.test",
+            "--author",
+            "alice.test",
+            "-n",
+            "2",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+
+    let rows = parse_jsonl(&out.stdout);
+    let uris: Vec<&str> = rows.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert_eq!(
+        uris,
+        [
+            "at://did:alice/app.bsky.feed.post/a1",
+            "at://did:orig/app.bsky.feed.post/b1",
+        ]
+    );
+    assert_eq!(rows[1]["repostedBy"], "bob.test");
+}
+
+#[tokio::test]
+async fn timeline_empty_author_fails_before_login() {
+    let server = MockServer::start().await;
+    mock_login(&server, 0).await;
+
+    for bad in ["", "@"] {
+        let (out, _, _) = run_cli(&server.uri(), &["timeline", "--author", bad], &[]).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "bad={bad:?} stderr={stderr}");
+        assert!(
+            stderr.contains("--author must not be empty"),
+            "bad={bad:?} stderr={stderr}"
+        );
+    }
+}

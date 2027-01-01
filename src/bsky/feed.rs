@@ -256,6 +256,16 @@ impl FeedEntry {
             },
         }
     }
+
+    fn timeline_item(&self) -> FeedItem {
+        let mut it = self.item();
+        if self.is_repost() {
+            it.by = self.reason.by.handle.clone();
+            it.reposted_at = self.reason.indexed_at.clone();
+            it.post.repost = false; // this is the original post; `by` says who reposted it
+        }
+        it
+    }
 }
 
 impl Client {
@@ -299,18 +309,28 @@ impl Client {
             q.push(("cursor", cursor.to_string()));
         }
         let (entries, next) = self.feed_page("app.bsky.feed.getTimeline", &q).await?;
-        let items = entries
-            .iter()
-            .map(|e| {
-                let mut it = e.item();
-                if e.is_repost() {
-                    it.by = e.reason.by.handle.clone();
-                    it.reposted_at = e.reason.indexed_at.clone();
-                    it.post.repost = false; // this is the original post; `by` says who reposted it
-                }
-                it
-            })
-            .collect();
+        let items = entries.iter().map(FeedEntry::timeline_item).collect();
+        Ok((items, next))
+    }
+
+    /// One page of an account's feed (posts, replies, and reposts), newest first, plus the
+    /// cursor for the next page (empty when there is none).
+    pub async fn get_author_feed(
+        &self,
+        actor: &str,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<(Vec<FeedItem>, String), Error> {
+        let mut q = vec![
+            ("actor", actor.to_string()),
+            ("limit", limit.to_string()),
+            ("filter", "posts_with_replies".to_string()),
+        ];
+        if !cursor.is_empty() {
+            q.push(("cursor", cursor.to_string()));
+        }
+        let (entries, next) = self.feed_page("app.bsky.feed.getAuthorFeed", &q).await?;
+        let items = entries.iter().map(FeedEntry::timeline_item).collect();
         Ok((items, next))
     }
 

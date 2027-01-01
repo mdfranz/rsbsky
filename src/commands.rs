@@ -825,9 +825,26 @@ pub async fn posts_list(
     Ok(())
 }
 
+/// Normalizes `--author` values (trims whitespace and leading `@`), rejects empty entries,
+/// and deduplicates while preserving first-seen order.
+pub fn normalize_timeline_authors(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let actor = normalize_actor(entry);
+        if actor.is_empty() {
+            return Err("--author must not be empty".into());
+        }
+        if !out.contains(&actor) {
+            out.push(actor);
+        }
+    }
+    Ok(out)
+}
+
 /// Options for [`timeline_list`].
 #[derive(Debug, Clone, Default)]
 pub struct TimelineOpts {
+    pub authors: Vec<String>,
     pub since: Option<DateTime<Utc>>,
     pub max_items: Option<usize>,
     pub json: bool,
@@ -912,7 +929,147 @@ struct TimelineLine<'a> {
     stats: TimelineStats,
 }
 
-/// Prints posts from your home timeline (Following), newest first.
+#[derive(Clone, Copy)]
+enum FeedSource<'a> {
+    Home,
+    Author(&'a str),
+}
+
+async fn fetch_timeline_page(
+    client: &bsky::Client,
+    source: FeedSource<'_>,
+    cursor: &str,
+    limit: usize,
+) -> Result<(Vec<bsky::FeedItem>, String), bsky::Error> {
+    match source {
+        FeedSource::Home => client.get_timeline(cursor, limit).await,
+        FeedSource::Author(actor) => client.get_author_feed(actor, cursor, limit).await,
+    }
+}
+
+fn emit_timeline_item(
+    it: &bsky::FeedItem,
+    opts: &TimelineOpts,
+    now: DateTime<Utc>,
+    out: &mut dyn Write,
+    term_width: Option<usize>,
+) {
+    if opts.json {
+        let line = TimelineLine {
+            uri: &it.uri,
+            cid: &it.cid,
+            url: it.post_url(),
+            created_at: &it.post.created_at,
+            author: TimelineAuthor {
+                did: &it.author.did,
+                handle: &it.author.handle,
+                display_name: &it.author.display_name,
+            },
+            text: &it.post.text,
+            reposted_by: &it.by,
+            reposted_at: &it.reposted_at,
+            reply_to: it.post.reply.then_some(TimelineReplyTo {
+                uri: &it.parent.uri,
+                handle: &it.post.parent_handle,
+                text: &it.post.parent_text,
+            }),
+            quote: (!it.post.quote.is_empty()).then_some(TimelineQuote {
+                uri: &it.post.quote_uri,
+                text: &it.post.quote,
+            }),
+            link: it.post.link.as_ref().map(|l| TimelineLink {
+                uri: &l.uri,
+                title: &l.title,
+            }),
+            images: &it.post.images,
+            attachments: &it.post.attach,
+            stats: TimelineStats {
+                likes: it.stats.likes,
+                reposts: it.stats.reposts,
+                replies: it.stats.replies,
+                quotes: it.stats.quotes,
+            },
+        };
+        if let Ok(s) = serde_json::to_string(&line) {
+            let _ = writeln!(out, "{s}");
+        }
+    } else {
+        let handle = sanitize(&it.author.handle);
+        let who = if it.by.is_empty() {
+            format!("@{handle}")
+        } else {
+            format!("@{handle} (reposted by @{})", sanitize(&it.by))
+        };
+        let mut body = format_post(&it.post, now);
+        if !it.post.quote.is_empty() {
+            body.push_str(&format!("  ▎ {}", collapse_ws(&sanitize(&it.post.quote))));
+        }
+        let mut line = format!("{who:<34} {body}");
+        if let Some(tw) = term_width {
+            line = truncate_width(&line, tw.saturating_sub(1));
+        }
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+async fn collect_timeline_source(
+    client: &bsky::Client,
+    source: FeedSource<'_>,
+    opts: &TimelineOpts,
+    mut on_item: impl FnMut(bsky::FeedItem),
+) -> Result<(), bsky::Error> {
+    if opts.max_items == Some(0) {
+        return Ok(());
+    }
+    let mut cursor = String::new();
+    let mut collected = 0usize;
+    loop {
+        let limit = if !opts.no_reposts && !opts.no_replies && opts.since.is_none() {
+            match opts.max_items {
+                Some(max) => (max - collected).clamp(1, 100),
+                None => 100,
+            }
+        } else {
+            100
+        };
+        let (items, next) = fetch_timeline_page(client, source, &cursor, limit).await?;
+        let tail_ts = items.iter().rev().find_map(item_activity_time);
+        let empty = items.is_empty();
+        for it in items {
+            if opts.no_reposts && !it.by.is_empty() {
+                continue;
+            }
+            if opts.no_replies && it.post.reply {
+                continue;
+            }
+            if opts
+                .since
+                .is_some_and(|cut| item_activity_time(&it).is_some_and(|t| t < cut))
+            {
+                continue;
+            }
+            on_item(it);
+            collected += 1;
+            if opts.max_items.is_some_and(|max| collected >= max) {
+                return Ok(());
+            }
+        }
+        if next.is_empty() || next == cursor || empty {
+            break;
+        }
+        if let Some(cut) = opts.since
+            && let Some(last_ts) = tail_ts
+            && last_ts < cut
+        {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(())
+}
+
+/// Prints posts from your home timeline (Following) or specific accounts (`--author`), newest
+/// first.
 pub async fn timeline_list(
     app: &App,
     opts: &TimelineOpts,
@@ -923,104 +1080,37 @@ pub async fn timeline_list(
     if opts.max_items == Some(0) {
         return Ok(());
     }
-    let mut cursor = String::new();
-    let mut printed = 0usize;
-    loop {
-        let limit = if !opts.no_reposts && !opts.no_replies && opts.since.is_none() {
-            match opts.max_items {
-                Some(max) => (max - printed).clamp(1, 100),
-                None => 100,
-            }
-        } else {
-            100
-        };
-        let (items, next) = app.client.get_timeline(&cursor, limit).await?;
-        for it in &items {
-            if opts.no_reposts && !it.by.is_empty() {
-                continue;
-            }
-            if opts.no_replies && it.post.reply {
-                continue;
-            }
-            if opts
-                .since
-                .is_some_and(|cut| item_activity_time(it).is_some_and(|t| t < cut))
-            {
-                continue;
-            }
-            if opts.json {
-                let line = TimelineLine {
-                    uri: &it.uri,
-                    cid: &it.cid,
-                    url: it.post_url(),
-                    created_at: &it.post.created_at,
-                    author: TimelineAuthor {
-                        did: &it.author.did,
-                        handle: &it.author.handle,
-                        display_name: &it.author.display_name,
-                    },
-                    text: &it.post.text,
-                    reposted_by: &it.by,
-                    reposted_at: &it.reposted_at,
-                    reply_to: it.post.reply.then_some(TimelineReplyTo {
-                        uri: &it.parent.uri,
-                        handle: &it.post.parent_handle,
-                        text: &it.post.parent_text,
-                    }),
-                    quote: (!it.post.quote.is_empty()).then_some(TimelineQuote {
-                        uri: &it.post.quote_uri,
-                        text: &it.post.quote,
-                    }),
-                    link: it.post.link.as_ref().map(|l| TimelineLink {
-                        uri: &l.uri,
-                        title: &l.title,
-                    }),
-                    images: &it.post.images,
-                    attachments: &it.post.attach,
-                    stats: TimelineStats {
-                        likes: it.stats.likes,
-                        reposts: it.stats.reposts,
-                        replies: it.stats.replies,
-                        quotes: it.stats.quotes,
-                    },
-                };
-                if let Ok(s) = serde_json::to_string(&line) {
-                    let _ = writeln!(out, "{s}");
-                }
-            } else {
-                let handle = sanitize(&it.author.handle);
-                let who = if it.by.is_empty() {
-                    format!("@{handle}")
-                } else {
-                    format!("@{handle} (reposted by @{})", sanitize(&it.by))
-                };
-                let mut body = format_post(&it.post, now);
-                if !it.post.quote.is_empty() {
-                    body.push_str(&format!("  ▎ {}", collapse_ws(&sanitize(&it.post.quote))));
-                }
-                let mut line = format!("{who:<34} {body}");
-                if let Some(tw) = term_width {
-                    line = truncate_width(&line, tw.saturating_sub(1));
-                }
-                let _ = writeln!(out, "{line}");
-            }
-            printed += 1;
-            if opts.max_items.is_some_and(|max| printed >= max) {
-                return Ok(());
-            }
+    match opts.authors.as_slice() {
+        [] => {
+            collect_timeline_source(&app.client, FeedSource::Home, opts, |it| {
+                emit_timeline_item(&it, opts, now, out, term_width);
+            })
+            .await
         }
-        if next.is_empty() || next == cursor || items.is_empty() {
-            break;
+        [author] => {
+            collect_timeline_source(&app.client, FeedSource::Author(author), opts, |it| {
+                emit_timeline_item(&it, opts, now, out, term_width);
+            })
+            .await
         }
-        if let Some(cut) = opts.since
-            && let Some(last_ts) = items.iter().rev().find_map(item_activity_time)
-            && last_ts < cut
-        {
-            break;
+        authors => {
+            let mut all = Vec::new();
+            for author in authors {
+                collect_timeline_source(&app.client, FeedSource::Author(author), opts, |it| {
+                    all.push(it);
+                })
+                .await?;
+            }
+            all.sort_by_key(|a| std::cmp::Reverse(item_activity_time(a)));
+            if let Some(max) = opts.max_items {
+                all.truncate(max);
+            }
+            for it in &all {
+                emit_timeline_item(it, opts, now, out, term_width);
+            }
+            Ok(())
         }
-        cursor = next;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1166,5 +1256,29 @@ mod tests {
         );
         it.reposted_at = "not-a-timestamp".into();
         assert!(item_activity_time(&it).is_none());
+    }
+
+    #[test]
+    fn normalize_timeline_authors_trims_dedups_and_rejects_empty() {
+        assert_eq!(
+            normalize_timeline_authors(&[]).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            normalize_timeline_authors(&[
+                " @alice.test ".into(),
+                "bob.test".into(),
+                "alice.test".into(),
+                "did:plc:123".into(),
+            ])
+            .unwrap(),
+            vec!["alice.test", "bob.test", "did:plc:123"]
+        );
+        for bad in ["", "   ", "@", " @ "] {
+            assert!(
+                normalize_timeline_authors(&[bad.into()]).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }
