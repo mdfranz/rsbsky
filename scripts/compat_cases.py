@@ -159,6 +159,10 @@ case("themes_preview_no_color", ["themes"], env=dict(NO_CREDS, NO_COLOR="1"))
 case("themes_preview_tty", ["themes"], env=NO_CREDS, tty=100, defer="colour escapes differ (lipgloss vs raw SGR); checked by unit tests")
 case("themes_with_args", ["themes", "x"], env=NO_CREDS, cmp="status")
 case("feed_without_terminal", ["feed"], routes=TIMELINE, cmp="stderr_first_line")  # both fail after login; wording differs
+case("review_without_terminal", ["review"], cmp="stderr_first_line")
+case("review_since_backlog_without_terminal", ["review", "--since", "5", "--backlog"], cmp="stderr_first_line")
+case("review_theme_flag_overrides_env", ["review", "--theme", "dracula"], env=dict(NO_CREDS, BSKYBAN_THEME="nope"))
+case("review_theme_unknown_flag_overrides_env", ["review", "--theme", "nope"], env=dict(NO_CREDS, BSKYBAN_THEME="dark"), cmp="status")
 case("block_command", ["block", "someone"])
 
 # ---------------------------------------------------------------- Phase 1: login and API errors
