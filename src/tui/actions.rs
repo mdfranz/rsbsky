@@ -100,18 +100,22 @@ pub async fn run_act(c: &Client, req: ActRequest) -> ActMsg {
                     .as_ref()
                     .map(|p| p.decision.as_str())
                     .unwrap_or_default();
-                if known.is_empty()
-                    && let Ok(fp) = c.get_profile(did).await
-                {
-                    known = viewer_uri(&fp, prev).to_string();
+                if known.is_empty() {
+                    match c.get_profile(did).await {
+                        Ok(fp) => known = viewer_uri(&fp, prev).to_string(),
+                        Err(e) => {
+                            msg.err = Some(e.to_string());
+                            return msg;
+                        }
+                    }
                 }
-                if !known.is_empty()
-                    && let Err(e) = delete_for(c, prev, &known).await
-                {
-                    msg.err = Some(e.to_string());
-                    return msg;
+                if !known.is_empty() {
+                    if let Err(e) = delete_for(c, prev, &known).await {
+                        msg.err = Some(e.to_string());
+                        return msg;
+                    }
+                    msg.lifted = true;
                 }
-                msg.lifted = true;
             }
             if is_remote(decision) {
                 match create_for(c, decision, did).await {
@@ -482,6 +486,7 @@ impl FeedApp {
         if let Some(prev) = &e.prev
             && !msg.is_undo
             && !msg.is_unfollow
+            && msg.lifted
             && is_remote(&prev.decision)
             && prev.decision != e.decision
         {
@@ -506,5 +511,124 @@ impl FeedApp {
             store::KEPT => Some(("kept", th.ok_style())),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::store::State;
+    use crate::tui::theme::Theme;
+
+    fn test_app() -> (tempfile::TempDir, FeedApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::new(dir.path().join("state.json"));
+        let app = FeedApp::new(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            "did:me",
+            "me.test",
+            state,
+        );
+        (dir, app)
+    }
+
+    fn override_msg(prev: &str, decision: &str, lifted: bool, err: Option<&str>) -> ActMsg {
+        ActMsg {
+            undo: UndoEntry {
+                idx: 0,
+                profile: Profile {
+                    did: "did:them".into(),
+                    handle: "them.test".into(),
+                    ..Default::default()
+                },
+                decision: decision.into(),
+                record: String::new(),
+                prev: Some(Entry::now("them.test", prev)),
+            },
+            is_undo: false,
+            is_unfollow: false,
+            new_uri: String::new(),
+            lifted,
+            err: err.map(str::to_string),
+        }
+    }
+
+    fn audit_events_from(eff: &[Effect]) -> Vec<&AuditEvent> {
+        eff.iter()
+            .filter_map(|e| match e {
+                Effect::Audit(ev) => Some(ev.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn state_only_override_skips_lift_audit_for_blocked_and_followed() {
+        for prev in [store::BLOCKED, store::FOLLOWED] {
+            let (_dir, mut app) = test_app();
+            app.state
+                .entries
+                .insert("did:them".into(), Entry::now("them.test", prev));
+
+            let eff = app.apply_act(override_msg(prev, store::KEPT, false, None));
+
+            assert_eq!(app.state.decision("did:them"), store::KEPT);
+            let evs = audit_events_from(&eff);
+            assert_eq!(evs.len(), 1, "expected only the keep event for prev={prev}");
+            assert_eq!(evs[0].action, "keep");
+            assert!(evs[0].ok);
+            assert_eq!(evs[0].prev, prev);
+        }
+    }
+
+    #[test]
+    fn lifted_override_emits_lift_audit_before_decision() {
+        for (prev, want_lift) in [(store::BLOCKED, "unblock"), (store::FOLLOWED, "unfollow")] {
+            let (_dir, mut app) = test_app();
+            app.state
+                .entries
+                .insert("did:them".into(), Entry::now("them.test", prev));
+
+            let eff = app.apply_act(override_msg(prev, store::KEPT, true, None));
+
+            assert_eq!(app.state.decision("did:them"), store::KEPT);
+            let evs = audit_events_from(&eff);
+            assert_eq!(
+                evs.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(),
+                vec![want_lift, "keep"]
+            );
+            assert_eq!(evs[0].detail, "lifted by kept");
+            assert!(evs[0].record.is_empty());
+            assert_eq!(evs[1].prev, prev);
+        }
+    }
+
+    #[test]
+    fn failed_lookup_on_override_preserves_state_and_audits_failure() {
+        let (_dir, mut app) = test_app();
+        app.state
+            .entries
+            .insert("did:them".into(), Entry::now("them.test", store::BLOCKED));
+
+        let eff = app.apply_act(override_msg(
+            store::BLOCKED,
+            store::KEPT,
+            false,
+            Some("app.bsky.actor.getProfile: boom"),
+        ));
+
+        assert_eq!(app.state.decision("did:them"), store::BLOCKED);
+        assert!(app.history.is_empty());
+        assert_eq!(app.err.as_deref(), Some("app.bsky.actor.getProfile: boom"));
+        let evs = audit_events_from(&eff);
+        assert_eq!(evs.len(), 1);
+        assert!(!evs[0].ok);
+        assert_eq!(evs[0].action, "keep");
+        assert!(evs[0].error.contains("getProfile"));
+        assert_eq!(evs[0].prev, store::BLOCKED);
     }
 }
