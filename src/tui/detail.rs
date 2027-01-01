@@ -104,10 +104,7 @@ impl FeedApp {
         }
     }
 
-    /// A post in full: a dim header, then the wrapped text indented. `full` adds reply
-    /// context and image links (used for the post under the cursor).
-    pub fn render_post(&self, p: &Post, w: i64, full: bool, now: Now) -> Vec<PLine> {
-        let dim = self.theme.dim_style();
+    fn post_header(&self, p: &Post, now: Now) -> PLine {
         let kind = if p.repost {
             " · repost"
         } else if p.reply {
@@ -116,7 +113,14 @@ impl FeedApp {
             ""
         };
         let age = age_of(&p.created_at, now);
-        let mut lines = vec![PLine::text(format!("{age} ago{kind}"), dim)];
+        PLine::text(format!("{age} ago{kind}"), self.theme.dim_style())
+    }
+
+    /// A post in full: a dim header, then the wrapped text indented. `full` adds reply
+    /// context and image links (used for the post under the cursor).
+    pub fn render_post(&self, p: &Post, w: i64, full: bool, now: Now) -> Vec<PLine> {
+        let dim = self.theme.dim_style();
+        let mut lines = vec![self.post_header(p, now)];
         if full && !p.parent_handle.is_empty() {
             let text = format!(
                 "↳ replying to @{}: {}",
@@ -190,18 +194,38 @@ impl FeedApp {
         vec![line, second]
     }
 
-    /// Cached version of [`render_post`], keyed by `(created_at, text, quote, cw, full)` and
-    /// cleared when the terminal width changes.
+    /// Cached version of [`render_post`], keyed by all rendered post fields and panel width.
+    /// Cleared when the terminal width changes; the relative age header is refreshed on each
+    /// hit so ages never freeze during long sessions.
     pub fn render_post_cached(&self, p: &Post, cw: i64, full: bool, now: Now) -> Vec<PLine> {
         let key = super::feed::PostClipKey {
             created_at: p.created_at.clone(),
             text: p.text.clone(),
             quote: p.quote.clone(),
+            repost: p.repost,
+            reply: p.reply,
+            attach: p.attach.clone(),
+            link: p.link.as_ref().map(|c| (c.uri.clone(), c.title.clone())),
+            parent_handle: if full {
+                p.parent_handle.clone()
+            } else {
+                String::new()
+            },
+            parent_text: if full {
+                p.parent_text.clone()
+            } else {
+                String::new()
+            },
+            images: if full { p.images.clone() } else { Vec::new() },
             cw,
             full,
         };
-        if let Some(lines) = self.post_clips.borrow().get(&key) {
-            return lines.clone();
+        if let Some(cached) = self.post_clips.borrow().get(&key) {
+            let mut lines = cached.clone();
+            if let Some(head) = lines.first_mut() {
+                *head = self.post_header(p, now);
+            }
+            return lines;
         }
         let lines = self.render_post(p, cw, full, now);
         if !p.created_at.is_empty() || !p.text.is_empty() {

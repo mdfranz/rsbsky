@@ -226,6 +226,13 @@ pub(super) struct PostClipKey {
     pub created_at: String,
     pub text: String,
     pub quote: String,
+    pub repost: bool,
+    pub reply: bool,
+    pub attach: Vec<String>,
+    pub link: Option<(String, String)>,
+    pub parent_handle: String,
+    pub parent_text: String,
+    pub images: Vec<String>,
     pub cw: i64,
     pub full: bool,
 }
@@ -297,6 +304,9 @@ pub struct FeedApp {
     pub posts_at: HashMap<String, Instant>,
     pub profile_req_ids: HashMap<String, u64>,
     pub posts_req_ids: HashMap<String, u64>,
+    pub(super) profile_stale: HashSet<String>,
+    pub(super) retry_profiles: HashSet<String>,
+    pub(super) retry_posts: HashSet<String>,
     /// Right-panel scroll offset.
     pub scroll: usize,
     /// The link picker, while open.
@@ -387,6 +397,9 @@ impl FeedApp {
             posts_at: HashMap::new(),
             profile_req_ids: HashMap::new(),
             posts_req_ids: HashMap::new(),
+            profile_stale: HashSet::new(),
+            retry_profiles: HashSet::new(),
+            retry_posts: HashSet::new(),
             scroll: 0,
             picking: None,
             pick_index: 0,
@@ -705,16 +718,21 @@ impl FeedApp {
         self.scroll = self.scroll.min(max);
     }
 
-    fn fetch_profile_if_needed(&mut self, did: String, now: Now) -> Option<Effect> {
+    fn fetch_profile_if_needed(&mut self, did: String, now: Now, retry: bool) -> Option<Effect> {
         let need_profile = match self.profiles.get(&did) {
             None => true,
             Some(ProfileSlot::Loading) => false,
-            Some(ProfileSlot::Loaded(_)) => self
-                .profile_at
-                .get(&did)
-                .is_some_and(|t| now.mono.saturating_duration_since(*t) >= PROFILE_CACHE_TTL),
+            Some(ProfileSlot::Loaded(_)) => {
+                self.profile_stale.contains(&did)
+                    || (retry && self.retry_profiles.contains(&did))
+                    || self.profile_at.get(&did).is_some_and(|t| {
+                        now.mono.saturating_duration_since(*t) >= PROFILE_CACHE_TTL
+                    })
+            }
         };
         let profile_req = need_profile.then(|| {
+            self.profile_stale.remove(&did);
+            self.retry_profiles.remove(&did);
             // Preserve any Loaded profile while a background TTL refresh is in flight.
             self.profiles
                 .entry(did.clone())
@@ -728,12 +746,15 @@ impl FeedApp {
         let need_posts = match self.posts.get(&did) {
             None => true,
             Some(PostsSlot::Loading) => false,
-            Some(PostsSlot::Loaded(_)) => self
-                .posts_at
-                .get(&did)
-                .is_some_and(|t| now.mono.saturating_duration_since(*t) >= PROFILE_CACHE_TTL),
+            Some(PostsSlot::Loaded(_)) => {
+                (retry && self.retry_posts.contains(&did))
+                    || self.posts_at.get(&did).is_some_and(|t| {
+                        now.mono.saturating_duration_since(*t) >= PROFILE_CACHE_TTL
+                    })
+            }
         };
         let posts_req = need_posts.then(|| {
+            self.retry_posts.remove(&did);
             // Preserve any Loaded posts while a background TTL refresh is in flight.
             self.posts.entry(did.clone()).or_insert(PostsSlot::Loading);
             self.posts_at.insert(did.clone(), now.mono);
@@ -752,9 +773,7 @@ impl FeedApp {
         })
     }
 
-    /// Profile and recent posts for the current and next author (follows browser, candidates
-    /// tab, or detail view).
-    pub fn prefetch(&mut self, now: Now) -> Vec<Effect> {
+    fn prefetch_inner(&mut self, now: Now, retry: bool) -> Vec<Effect> {
         let dids: Vec<String> = if let Some(b) = &self.follows {
             (b.selected..=b.selected + 1)
                 .filter_map(|i| b.accounts.get(i).map(|p| p.did.clone()))
@@ -771,8 +790,14 @@ impl FeedApp {
             }
         };
         dids.into_iter()
-            .filter_map(|did| self.fetch_profile_if_needed(did, now))
+            .filter_map(|did| self.fetch_profile_if_needed(did, now, retry))
             .collect()
+    }
+
+    /// Profile and recent posts for the current and next author (follows browser, candidates
+    /// tab, or detail view).
+    pub fn prefetch(&mut self, now: Now) -> Vec<Effect> {
+        self.prefetch_inner(now, false)
     }
 
     /// Handles `↑`/`↓`/`PgUp`/`PgDn` scrolling for the right panel.
@@ -1045,7 +1070,7 @@ impl FeedApp {
                 self.scroll = 0;
             }
             KeyCode::Char('R') => {
-                let mut effects = self.prefetch(now);
+                let mut effects = self.prefetch_inner(now, true);
                 let need_load = self
                     .follows
                     .as_ref()
@@ -1316,6 +1341,7 @@ impl FeedApp {
                 }
                 match result {
                     Ok(p) => {
+                        self.retry_profiles.remove(&did);
                         self.profiles.insert(did.clone(), ProfileSlot::Loaded(p));
                         self.profile_at.insert(did, now.mono);
                     }
@@ -1323,6 +1349,8 @@ impl FeedApp {
                         if matches!(self.profiles.get(&did), Some(ProfileSlot::Loading)) {
                             self.profiles.remove(&did);
                             self.profile_at.remove(&did);
+                        } else {
+                            self.retry_profiles.insert(did);
                         }
                         self.err = Some(e);
                     }
@@ -1336,6 +1364,7 @@ impl FeedApp {
                 }
                 match result {
                     Ok(p) => {
+                        self.retry_posts.remove(&did);
                         self.posts.insert(did.clone(), PostsSlot::Loaded(p));
                         self.posts_at.insert(did, now.mono);
                     }
@@ -1343,6 +1372,8 @@ impl FeedApp {
                         if matches!(self.posts.get(&did), Some(PostsSlot::Loading)) {
                             self.posts.remove(&did);
                             self.posts_at.remove(&did);
+                        } else {
+                            self.retry_posts.insert(did);
                         }
                         self.err = Some(e);
                     }
@@ -4264,14 +4295,32 @@ mod tests {
         let _ = a.render_post_cached(&Post::default(), rw, false, now);
         assert_eq!(a.post_clips.borrow().len(), 2);
 
-        // Cached entry is reused on repeat calls even if rendered with a different `now`.
+        // Cached body is reused on repeat calls without growing post_clips, while the age refreshes.
         let cached = a.render_post_cached(
             &a.items[0].post,
             rw - 2,
             true,
             now.plus(Duration::from_secs(3600)),
         );
-        assert_eq!(cached[0].plain(), "5m ago");
+        assert_eq!(cached[0].plain(), "1h ago");
+        assert_eq!(a.post_clips.borrow().len(), 2);
+
+        // Posts sharing created_at/text/quote but differing in other rendered fields do not collide.
+        let mut reply_variant = a.items[0].post.clone();
+        reply_variant.reply = true;
+        let reply_lines = a.render_post_cached(&reply_variant, rw - 2, true, now);
+        assert!(reply_lines[0].plain().ends_with(" · reply"));
+        assert_eq!(a.post_clips.borrow().len(), 3);
+
+        let mut img_variant = a.items[0].post.clone();
+        img_variant.images = vec!["https://cdn/1.jpg".into()];
+        let img_lines = a.render_post_cached(&img_variant, rw - 2, true, now);
+        assert!(
+            img_lines
+                .iter()
+                .any(|l| l.plain().contains("image 1: https://cdn/1.jpg"))
+        );
+        assert_eq!(a.post_clips.borrow().len(), 4);
 
         // Width change clears old post_clips; clamp_scroll re-renders at the new panel width.
         let new_w = prev_w + 10;
@@ -4289,5 +4338,159 @@ mod tests {
         let _ = a.post_right(60, now);
         assert!(a.post_clips.borrow().keys().any(|k| k.full && k.cw == 58));
         assert!(a.post_clips.borrow().keys().any(|k| !k.full && k.cw == 60));
+    }
+
+    #[test]
+    fn action_invalidates_inflight_profile_refresh_and_schedules_fresh_fetch() {
+        let mut a = authored(1);
+        let t0 = Now::current();
+        a.items[0].author.viewer.following = "at://did:me/app.bsky.graph.follow/f1".into();
+        a.in_post = true;
+        a.prefetch(t0);
+        let loaded_profile = Profile {
+            did: "did:a0".into(),
+            handle: "user0.test".into(),
+            viewer: crate::bsky::Viewer {
+                following: "at://did:me/app.bsky.graph.follow/f1".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: a.profile_req_ids["did:a0"],
+                result: Ok(Box::new(loaded_profile.clone())),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: a.posts_req_ids["did:a0"],
+                result: Ok(vec![]),
+            },
+            t0,
+        );
+
+        // Start a background TTL refresh.
+        let t1 = t0.plus(PROFILE_CACHE_TTL);
+        let eff = a.prefetch(t1);
+        let Effect::FetchProfile {
+            profile_req: Some(stale_req),
+            ..
+        } = eff[0]
+        else {
+            panic!("{eff:?}");
+        };
+
+        // Unfollow finishes while the TTL refresh is in flight.
+        a.on_key(key(KeyCode::Char('u')), t1);
+        let ureq = act_req(&a.on_key(key(KeyCode::Char('u')), t1));
+        let eff = a.on_msg(Msg::Act(Box::new(ok_msg(&ureq, ""))), t1);
+        let fresh_req = eff
+            .iter()
+            .find_map(|e| match e {
+                Effect::FetchProfile {
+                    did,
+                    profile_req: Some(r),
+                    ..
+                } if did == "did:a0" => Some(*r),
+                _ => None,
+            })
+            .expect("action should schedule a fresh profile fetch");
+        assert_ne!(fresh_req, stale_req);
+        assert!(a.subject().unwrap().viewer.following.is_empty());
+
+        // The older in-flight response arrives with pre-action viewer state and is ignored.
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: stale_req,
+                result: Ok(Box::new(loaded_profile)),
+            },
+            t1,
+        );
+        assert!(a.subject().unwrap().viewer.following.is_empty());
+    }
+
+    #[test]
+    fn follows_r_retries_failed_background_ttl_refresh() {
+        let mut a = authored(2);
+        let t0 = Now::current();
+        let req = open_browser(&mut a, t0);
+        deliver(&mut a, req, follow_page(1, ""), t0);
+        let p_req1 = a.profile_req_ids["did:f0"];
+        let q_req1 = a.posts_req_ids["did:f0"];
+        a.on_msg(
+            Msg::Profile {
+                did: "did:f0".into(),
+                req: p_req1,
+                result: Ok(Box::new(Profile {
+                    did: "did:f0".into(),
+                    handle: "f0.test".into(),
+                    ..Default::default()
+                })),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:f0".into(),
+                req: q_req1,
+                result: Ok(vec![]),
+            },
+            t0,
+        );
+
+        // Advance past TTL and trigger background refresh.
+        let t1 = t0.plus(PROFILE_CACHE_TTL);
+        let eff = a.prefetch(t1);
+        let Effect::FetchProfile {
+            profile_req: Some(p_req2),
+            posts_req: Some(q_req2),
+            ..
+        } = eff[0]
+        else {
+            panic!("{eff:?}");
+        };
+
+        // Background TTL refresh fails: Loaded data stays intact, hints offer R retry.
+        a.on_msg(
+            Msg::Profile {
+                did: "did:f0".into(),
+                req: p_req2,
+                result: Err("profile ttl boom".into()),
+            },
+            t1,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:f0".into(),
+                req: q_req2,
+                result: Err("posts ttl boom".into()),
+            },
+            t1,
+        );
+        assert_eq!(a.err.as_deref(), Some("posts ttl boom"));
+        assert_eq!(a.subject().unwrap().handle, "f0.test");
+        assert_eq!(a.hint_items(), ["R retry", "esc back"]);
+
+        // Pressing R immediately retries both failed TTL refreshes without waiting 5 minutes.
+        let eff = a.on_key(key(KeyCode::Char('R')), t1);
+        assert_eq!(eff.len(), 1);
+        assert!(matches!(
+            eff[0],
+            Effect::FetchProfile {
+                ref did,
+                profile_req: Some(_),
+                posts_req: Some(_),
+            } if did == "did:f0"
+        ));
+        assert!(a.err.is_none());
+        assert_eq!(
+            a.hint_items(),
+            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+        );
     }
 }

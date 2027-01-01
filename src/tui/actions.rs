@@ -339,6 +339,21 @@ impl FeedApp {
         vec![Effect::Act(Box::new(ActRequest::Undo(e)))]
     }
 
+    fn invalidate_profile(&mut self, did: &str) {
+        self.profile_req_ids.remove(did);
+        self.profile_at.remove(did);
+        self.retry_profiles.remove(did);
+        match self.profiles.get(did) {
+            Some(ProfileSlot::Loading) => {
+                self.profiles.remove(did);
+            }
+            Some(ProfileSlot::Loaded(_)) => {
+                self.profile_stale.insert(did.to_string());
+            }
+            None => {}
+        }
+    }
+
     /// Records the outcome of a finished remote action: all state writes happen here.
     pub fn apply_act(&mut self, msg: ActMsg, now: Now) -> Vec<Effect> {
         self.busy = false;
@@ -352,6 +367,7 @@ impl FeedApp {
             }
             if msg.lifted {
                 self.records.remove(&did); // that record is gone; look it up afresh next time
+                self.invalidate_profile(&did);
             }
             effects.push(self.audit_effect(self.audit_event(&msg)));
             self.quitting = false; // show the failure before allowing another quit
@@ -442,6 +458,7 @@ impl FeedApp {
             }
             self.status = format!("{} @{}", e.decision, e.profile.handle);
         }
+        self.invalidate_profile(&did);
         self.err = None;
         for ev in self.audit_events(&msg) {
             effects.push(self.audit_effect(ev));
