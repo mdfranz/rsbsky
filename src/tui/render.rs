@@ -252,7 +252,7 @@ impl FeedApp {
         let th = &self.theme;
         if let Some(b) = &self.follows {
             let mut spans = vec![
-                span("bskyban", th.title()),
+                span("rsbsky", th.title()),
                 span("   ", Style::new()),
                 span(
                     format!("Accounts followed by @{}", sanitize(&b.actor.handle)),
@@ -263,14 +263,14 @@ impl FeedApp {
             return Line::from(spans);
         }
         if self.tabs.len() == 1 {
-            let mut spans = vec![span(format!("bskyban {}", self.title), th.title())];
+            let mut spans = vec![span(format!("rsbsky {}", self.title), th.title())];
             if !self.new_posts.is_empty() {
                 spans.push(span(format!(" (+{} new)", self.new_posts.len()), th.base()));
             }
             spans.extend(self.scroll_pos(rl, now));
             return Line::from(spans);
         }
-        let mut spans = vec![span("bskyban", th.title())];
+        let mut spans = vec![span("rsbsky", th.title())];
         for (i, &t) in self.tabs.iter().enumerate() {
             spans.push(span("   ", Style::new()));
             let label = match t {
@@ -313,7 +313,14 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
         app.right_lines(now)
     };
 
-    buf.set_line(area.x, area.y, &app.tab_bar(&rl, now), area.width);
+    let title = app.tab_bar(&rl, now);
+    buf.set_line(area.x, area.y, &title, area.width);
+    // the commit sits at the right edge, and gives way to the title on narrow terminals
+    let commit_width = width(app.commit);
+    if commit_width > 0 && title.width() + 2 + commit_width <= area.width as usize {
+        let x = area.right() - commit_width as u16;
+        buf.set_string(x, area.y, app.commit, th.dim_style());
+    }
 
     // bottom block: error, one of loading-more / status, then the hints
     let mut bottom: Vec<Line<'static>> = Vec::new();
@@ -840,7 +847,7 @@ mod tests {
         let a = app_with(sample(), 70, 24);
         let (rows, links) = draw(&a);
         let expected = [
-            "bskyban   Following   Reposts",
+            "rsbsky   Following   Reposts",
             "",
             "▸ 1m    Alice (@alice.test)",
             "        first post",
@@ -980,16 +987,16 @@ mod tests {
             post("n1", "x.test", "X", "new", Cd::minutes(1)),
             post("n2", "y.test", "Y", "new", Cd::minutes(1)),
         ];
-        assert_eq!(draw(&a).0[0], "bskyban   Following (+2 new)   Reposts");
+        assert_eq!(draw(&a).0[0], "rsbsky   Following (+2 new)   Reposts");
         a.refresh_err = Some("down".into());
         assert_eq!(
             draw(&a).0[0],
-            "bskyban   Following (+2 new)   Reposts   ⚠ refresh failed"
+            "rsbsky   Following (+2 new)   Reposts   ⚠ refresh failed"
         );
         a.new_posts.clear();
         assert_eq!(
             draw(&a).0[0],
-            "bskyban   Following   Reposts   ⚠ refresh failed"
+            "rsbsky   Following   Reposts   ⚠ refresh failed"
         );
     }
 
@@ -1281,7 +1288,7 @@ mod detail_tests {
         let a = loaded_app(120, 30);
         let (r, links) = rows(&a);
         let expected = [
-            ("bskyban   Following   Reposts (0)", ""),
+            ("rsbsky   Following   Reposts (0)", ""),
             ("", ""),
             ("Alice Example  1 of 3", "▸ This post · 1 of 3"),
             ("@alice.test", "┃ 5m ago"),
@@ -1659,7 +1666,7 @@ mod action_tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
         let links = render(&a, &mut buf, now());
         let r = buffer_text(&buf);
-        assert_eq!(r[0], "bskyban   Accounts followed by @alice.test");
+        assert_eq!(r[0], "rsbsky   Accounts followed by @alice.test");
         assert_eq!(r[2], format!("{:<52}Recent posts", "Ex One  1 of 2+"));
         assert_eq!(r[3], "@x1.test");
         assert_eq!(r[4], format!("{:<52}2h ago", "open profile ↗"));
@@ -1742,7 +1749,7 @@ mod action_tests {
             .insert("did:x1".into(), PostsSlot::Loaded(vec![recent]));
         a.follows = Some(browser(vec![p], "c", 0));
         let r = rows(&a);
-        assert_eq!(r[0], "bskyban   Accounts followed by @alice.test");
+        assert_eq!(r[0], "rsbsky   Accounts followed by @alice.test");
         assert_eq!(r[2], "Ex One  1 of 1+");
         let rp = r.iter().position(|l| l == "Recent posts").unwrap();
         assert!(rp > 2 && r[rp - 1].is_empty());
@@ -1928,7 +1935,7 @@ mod tab_and_review_tests {
         let (buf, lines, _) = draw_tb(&a);
         assert_eq!(
             lines[0],
-            "bskyban   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
+            "rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
         );
         let fol_x = lines[0].find("Following").unwrap() as u16;
         let rep_x = lines[0].find("Reposts (2)").unwrap() as u16;
@@ -1965,7 +1972,7 @@ mod tab_and_review_tests {
         );
         let (buf, lines, _) = draw_tb(&a);
         assert!(
-            lines[0].starts_with("bskyban   Following (+2 new)   Reposts (2)   ⚠ refresh failed")
+            lines[0].starts_with("rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed")
                 && lines[0].ends_with("[0%]"),
             "{}",
             lines[0]
@@ -1992,12 +1999,12 @@ mod tab_and_review_tests {
         a.tab = 1;
         a.loading = true;
         let (_, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "bskyban   Following   Reposts");
+        assert_eq!(lines[0], "rsbsky   Following   Reposts");
         assert_eq!(lines[2], "⣾ loading…");
 
         a.loading = false;
         let (_, lines, links) = draw_tb(&a);
-        assert_eq!(lines[0], "bskyban   Following   Reposts (2)");
+        assert_eq!(lines[0], "rsbsky   Following   Reposts (2)");
         assert_eq!(
             lines[2],
             format!("{:<52}Reposted by @r1.test, @r2.test", "Carol  1 of 2")
@@ -2068,7 +2075,7 @@ mod tab_and_review_tests {
 
         // Loading state
         let (_, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "bskyban review");
+        assert_eq!(lines[0], "rsbsky review");
         assert_eq!(lines[2], "⣾ loading…");
 
         // Active follower: Recent posts only (no Reposted by / Reposted post)
@@ -2091,11 +2098,7 @@ mod tab_and_review_tests {
             ),
         );
         let (_, lines, _) = draw_tb(&a);
-        assert!(
-            lines[0].starts_with("bskyban review   [0%]"),
-            "{}",
-            lines[0]
-        );
+        assert!(lines[0].starts_with("rsbsky review   [0%]"), "{}", lines[0]);
         assert_eq!(lines[2], format!("{:<52}Recent posts", "Fiona  1 of 2"));
         let all = lines.join("\n");
         assert!(!all.contains("Reposted by") && !all.contains("Reposted post"));
@@ -2120,6 +2123,37 @@ mod tab_and_review_tests {
         let (buf, lines, _) = draw_tb(&a);
         assert_eq!(lines[2], "All caught up — nothing new. (← to go back)");
         assert_eq!(buf[(0, 2)].style().fg, a.theme.ok);
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+    use crate::store::State;
+    use crate::tui::theme::Theme;
+
+    #[test]
+    fn commit_is_right_aligned_and_dropped_when_the_title_needs_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = FeedApp::new_feed(
+            Theme::named("dark", true, true),
+            std::time::Duration::ZERO,
+            false,
+            false,
+            "did:me",
+            "me.test",
+            State::new(dir.path().join("state.json")),
+        );
+        a.commit = "abc1234+";
+        for (w, shown) in [(80u16, true), (36, false)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, 10));
+            a.width = w;
+            a.height = 10;
+            render(&a, &mut buf, Now::current());
+            let first = &buffer_text(&buf)[0];
+            assert!(first.starts_with("rsbsky   Following"), "{first}");
+            assert_eq!(first.ends_with("abc1234+"), shown, "width {w}: {first}");
+        }
     }
 }
 
@@ -2195,7 +2229,7 @@ mod compose_and_posts_tests {
         let mut a = feed_app(60, 16);
         a.start_compose(None, None);
         let (buf, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "bskyban   Following   Reposts (0)");
+        assert_eq!(lines[0], "rsbsky   Following   Reposts (0)");
         assert_eq!(lines[2], "New post");
         assert_eq!(lines[4], "What's up?");
         assert!(
@@ -2240,7 +2274,7 @@ mod compose_and_posts_tests {
         a.spin_frame = 1;
         a.in_post = true;
         let (_, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "bskyban   Following   Reposts (0)");
+        assert_eq!(lines[0], "rsbsky   Following   Reposts (0)");
         assert_eq!(lines[14], "⣽ posting…");
         assert!(!lines.iter().any(|l| l.contains("hidden while composing")));
     }
@@ -2289,7 +2323,7 @@ mod compose_and_posts_tests {
         a.items = vec![item("own1", "did:me", "me.test", "my own post")];
 
         let (_, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "bskyban posts");
+        assert_eq!(lines[0], "rsbsky posts");
         let hints = a.hint_lines().join(" ");
         for want in [
             "d delete",
@@ -2308,7 +2342,7 @@ mod compose_and_posts_tests {
             item("n1", "did:me", "me.test", "new 1"),
             item("n2", "did:me", "me.test", "new 2"),
         ];
-        assert_eq!(draw_tb(&a).1[0], "bskyban posts (+2 new)");
+        assert_eq!(draw_tb(&a).1[0], "rsbsky posts (+2 new)");
         a.new_posts.clear();
 
         // Scrollable detail view shows [pct%] on single-tab header.
@@ -2325,6 +2359,6 @@ mod compose_and_posts_tests {
                     .collect(),
             ),
         );
-        assert_eq!(draw_tb(&a).1[0], "bskyban posts   [0%]");
+        assert_eq!(draw_tb(&a).1[0], "rsbsky posts   [0%]");
     }
 }
