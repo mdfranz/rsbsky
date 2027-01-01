@@ -9,7 +9,7 @@
 
 use ratatui::style::Style;
 
-use super::feed::{Effect, FeedApp, Mode, ProfileSlot, TabId};
+use super::feed::{Effect, FeedApp, Mode, Now, ProfileSlot, TabId};
 use crate::app::{create_for, delete_for, is_remote, viewer_uri};
 use crate::bsky::{Client, Profile};
 use crate::store::{self, AuditEvent, Entry, Snapshot};
@@ -339,8 +339,23 @@ impl FeedApp {
         vec![Effect::Act(Box::new(ActRequest::Undo(e)))]
     }
 
+    fn invalidate_profile(&mut self, did: &str) {
+        self.profile_req_ids.remove(did);
+        self.profile_at.remove(did);
+        self.retry_profiles.remove(did);
+        match self.profiles.get(did) {
+            Some(ProfileSlot::Loading) => {
+                self.profiles.remove(did);
+            }
+            Some(ProfileSlot::Loaded(_)) => {
+                self.profile_stale.insert(did.to_string());
+            }
+            None => {}
+        }
+    }
+
     /// Records the outcome of a finished remote action: all state writes happen here.
-    pub fn apply_act(&mut self, msg: ActMsg) -> Vec<Effect> {
+    pub fn apply_act(&mut self, msg: ActMsg, now: Now) -> Vec<Effect> {
         self.busy = false;
         let e = msg.undo.clone();
         let did = e.profile.did.clone();
@@ -352,6 +367,7 @@ impl FeedApp {
             }
             if msg.lifted {
                 self.records.remove(&did); // that record is gone; look it up afresh next time
+                self.invalidate_profile(&did);
             }
             effects.push(self.audit_effect(self.audit_event(&msg)));
             self.quitting = false; // show the failure before allowing another quit
@@ -442,6 +458,7 @@ impl FeedApp {
             }
             self.status = format!("{} @{}", e.decision, e.profile.handle);
         }
+        self.invalidate_profile(&did);
         self.err = None;
         for ev in self.audit_events(&msg) {
             effects.push(self.audit_effect(ev));
@@ -450,7 +467,7 @@ impl FeedApp {
             effects.push(Effect::Quit);
             return effects;
         }
-        effects.extend(self.prefetch());
+        effects.extend(self.prefetch(now));
         effects
     }
 
@@ -620,7 +637,7 @@ mod tests {
                 .entries
                 .insert("did:them".into(), Entry::now("them.test", prev));
 
-            let eff = app.apply_act(override_msg(prev, store::KEPT, false, None));
+            let eff = app.apply_act(override_msg(prev, store::KEPT, false, None), Now::current());
 
             assert_eq!(app.state.decision("did:them"), store::KEPT);
             let evs = audit_events_from(&eff);
@@ -639,7 +656,7 @@ mod tests {
                 .entries
                 .insert("did:them".into(), Entry::now("them.test", prev));
 
-            let eff = app.apply_act(override_msg(prev, store::KEPT, true, None));
+            let eff = app.apply_act(override_msg(prev, store::KEPT, true, None), Now::current());
 
             assert_eq!(app.state.decision("did:them"), store::KEPT);
             let evs = audit_events_from(&eff);
@@ -660,12 +677,15 @@ mod tests {
             .entries
             .insert("did:them".into(), Entry::now("them.test", store::BLOCKED));
 
-        let eff = app.apply_act(override_msg(
-            store::BLOCKED,
-            store::KEPT,
-            false,
-            Some("app.bsky.actor.getProfile: boom"),
-        ));
+        let eff = app.apply_act(
+            override_msg(
+                store::BLOCKED,
+                store::KEPT,
+                false,
+                Some("app.bsky.actor.getProfile: boom"),
+            ),
+            Now::current(),
+        );
 
         assert_eq!(app.state.decision("did:them"), store::BLOCKED);
         assert!(app.history.is_empty());

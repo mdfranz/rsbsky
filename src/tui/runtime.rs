@@ -193,35 +193,48 @@ pub async fn run(
                         pending.extend(app.on_msg(Msg::AuditFailed(e.to_string()), Now::current()));
                     }
                 }
-                Effect::FetchProfile { did } => {
-                    let (c1, tx1, d1) = (client.clone(), tx.clone(), did.clone());
-                    let span = tracing::info_span!("fetch profile", logfire.msg = "fetch profile");
-                    tasks.spawn(
-                        async move {
-                            let result = c1
-                                .get_profile(&d1)
-                                .await
-                                .map(Box::new)
-                                .map_err(|e| e.to_string());
-                            let _ = tx1.send(Msg::Profile { did: d1, result });
-                        }
-                        .instrument(span),
-                    );
-                    let (c, tx) = (client.clone(), tx.clone());
-                    let span = tracing::info_span!(
-                        "fetch recent posts",
-                        logfire.msg = "fetch recent posts"
-                    );
-                    tasks.spawn(
-                        async move {
-                            let result = c
-                                .get_recent_posts(&did, RECENT_POSTS)
-                                .await
-                                .map_err(|e| e.to_string());
-                            let _ = tx.send(Msg::Posts { did, result });
-                        }
-                        .instrument(span),
-                    );
+                Effect::FetchProfile {
+                    did,
+                    profile_req,
+                    posts_req,
+                } => {
+                    if let Some(req) = profile_req {
+                        let (c1, tx1, d1) = (client.clone(), tx.clone(), did.clone());
+                        let span =
+                            tracing::info_span!("fetch profile", logfire.msg = "fetch profile");
+                        tasks.spawn(
+                            async move {
+                                let result = c1
+                                    .get_profile(&d1)
+                                    .await
+                                    .map(Box::new)
+                                    .map_err(|e| e.to_string());
+                                let _ = tx1.send(Msg::Profile {
+                                    did: d1,
+                                    req,
+                                    result,
+                                });
+                            }
+                            .instrument(span),
+                        );
+                    }
+                    if let Some(req) = posts_req {
+                        let (c, tx) = (client.clone(), tx.clone());
+                        let span = tracing::info_span!(
+                            "fetch recent posts",
+                            logfire.msg = "fetch recent posts"
+                        );
+                        tasks.spawn(
+                            async move {
+                                let result = c
+                                    .get_recent_posts(&did, RECENT_POSTS)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(Msg::Posts { did, req, result });
+                            }
+                            .instrument(span),
+                        );
+                    }
                 }
                 Effect::Open {
                     urls,
