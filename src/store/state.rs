@@ -267,12 +267,6 @@ impl State {
         Ok(())
     }
 
-    /// Writes the file atomically. Creates the directory 0700 and the file 0600.
-    pub fn save(&self) -> std::io::Result<()> {
-        self.ensure_dir()?;
-        self.write()
-    }
-
     /// Records `decision` for `did` as of now.
     pub fn set(&mut self, did: &str, handle: &str, decision: &str) -> std::io::Result<()> {
         self.put(did, Entry::now(handle, decision))
@@ -575,6 +569,25 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["state.json", "state.json.lock"]);
+    }
+
+    #[test]
+    fn corrupt_state_blocks_mutations_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = State::new(&path);
+        s.set("did:a", "a", "kept").unwrap();
+        let before = s.entries.clone();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(s.set("did:b", "b", "blocked").is_err());
+        assert!(s.put("did:b", Entry::default()).is_err());
+        assert!(s.delete("did:a").is_err());
+        assert!(
+            s.put_missing(BTreeMap::from([("did:b".into(), Entry::default())]))
+                .is_err()
+        );
+        assert_eq!(s.entries, before);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
     }
 
     #[test]

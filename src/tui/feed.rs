@@ -2933,10 +2933,7 @@ mod tests {
     #[test]
     fn a_pending_unfollow_or_undo_retries_its_own_kind_of_save() {
         let mut a = authored(2);
-        a.state
-            .entries
-            .insert("did:a0".into(), Entry::now("user0.test", "followed"));
-        a.state.save().unwrap();
+        a.state.set("did:a0", "user0.test", "followed").unwrap();
         let now = Now::current();
         a.on_key(key(KeyCode::Char('u')), now);
         let req = act_req(&a.on_key(key(KeyCode::Char('u')), now));
