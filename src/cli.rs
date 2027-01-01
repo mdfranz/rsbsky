@@ -38,7 +38,7 @@ Environment:
 #[derive(Parser, Debug)]
 #[command(
     name = "rsbsky",
-    version,
+    version = env!("RSBSKY_VERSION"),
     about = "rsbsky - review and block Bluesky followers (Rust port of bskyban)",
     after_help = AFTER_HELP,
     args_conflicts_with_subcommands = true

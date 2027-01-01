@@ -319,6 +319,8 @@ pub struct FeedApp {
     // composer, busy actions). Always false in Phase 2, but already consulted.
     pub in_post: bool,
     pub composing: bool,
+    /// Short commit hash shown on the title row; empty in tests and builds without git.
+    pub commit: &'static str,
     pub reply_to: Option<FeedItem>,
     pub quoting: Option<FeedItem>,
     pub input: ComposeInput,
@@ -419,6 +421,7 @@ impl FeedApp {
             animating: false,
             in_post: false,
             composing: false,
+            commit: "",
             reply_to: None,
             quoting: None,
             input: ComposeInput::default(),

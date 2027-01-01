@@ -126,5 +126,11 @@ durations plus the `Nd` day form (no fractional hours).
   - Draft text is retained on failure and deferred quits are cancelled; `refresh` holds new posts while composing; every write/interaction appends a Go-compatible audit event (`source: tui:following`, `via` for reply/quote targets).
 - **Verification:** `scripts/compat.py check` (`185 passed, 0 failed, 1 deferred`, including `posts_without_terminal` and `posts_theme_*`), `scripts/roundtrip.py` (extended with Phase 6 `post`, `like`/`unlike`, `delete-post`, `posts --json`, and shared `audit.jsonl` checks; self-roundtrip passed locally — live Go-binary `compat-diff`/`roundtrip` requires `../bskyban/bskyban`), `tests/compat.rs` (11 tests), and `scripts/tui_check.py` (tmux checks for `n`/`r`/`t` repost+duplicate+quote/`h` like+unlike/`d` delete/failed draft retention/`rsbsky posts` TUI refresh+delete, plus raw PTY bracketed paste enable/disable assertions).
 
+## Mouse wheel
+Unlike Go, the TUI asks for alternate scroll mode (`ESC[?1007h`), so the wheel sends `↑`/`↓` where the terminal supports it. The mouse is not captured.
+
+## Title row
+The TUI says `rsbsky` where Go says `bskyban`, and shows the short build commit at the right edge (`+` for uncommitted changes). State paths and `BSKYBAN_*` variables keep their names.
+
 ## Temporary stubs
 No temporary command stubs remain; all CLI commands and TUI views from Phases 0-6 are implemented. One compatibility-matrix case remains deferred: `themes_preview_tty` (colour escapes differ between lipgloss and raw SGR; covered by unit tests).

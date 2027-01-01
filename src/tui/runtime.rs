@@ -53,6 +53,12 @@ pub enum CandidateLoader {
     Posts,
 }
 
+/// Alternate scroll mode (DEC 1007): the terminal sends the wheel as Up/Down on the alternate
+/// screen. Unlike mouse capture this keeps text selection and link clicks. The user's setting
+/// is saved first and put back on exit, because some terminals have it on already.
+const WHEEL_ON: &[u8] = b"\x1b[?1007s\x1b[?1007h";
+const WHEEL_OFF: &[u8] = b"\x1b[?1007r";
+
 /// Puts the terminal in raw mode on the alternate screen and restores it on drop, whether
 /// the program ends normally, with an error, or by unwinding from a panic.
 pub struct TerminalGuard;
@@ -75,7 +81,11 @@ impl TerminalGuard {
             let _ = disable_raw_mode(); // partial initialization: undo what succeeded
             return Err(e);
         }
-        Ok(TerminalGuard)
+        let guard = TerminalGuard; // from here on, drop undoes the setup
+        let mut out = io::stdout();
+        out.write_all(WHEEL_ON)?;
+        out.flush()?;
+        Ok(guard)
     }
 }
 
@@ -90,6 +100,7 @@ impl Drop for TerminalGuard {
 pub fn restore_terminal() {
     let mut out = io::stdout();
     let _ = out.write_all(b"\x1b]8;;\x1b\\\x1b[0m");
+    let _ = out.write_all(WHEEL_OFF);
     let _ = execute!(
         out,
         crossterm::cursor::Show,
@@ -185,6 +196,7 @@ pub async fn run(
     audit: Audit,
     loader: CandidateLoader,
 ) -> io::Result<()> {
+    app.commit = env!("RSBSKY_COMMIT");
     let client = Arc::new(client);
     let first_page: Arc<OnceCell<FirstPage>> = Arc::new(OnceCell::new());
     let mut first_page_used = false;
