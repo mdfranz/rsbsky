@@ -46,6 +46,8 @@ pub struct Theme {
     pub ok: Option<Color>,
     pub heading: Option<Color>,
     pub accent: Option<Color>,
+    /// Selected-row foreground; overrides default text colour when set.
+    pub sel_fg: Option<Color>,
     /// Selected-row background; `None` selects with reverse video.
     pub sel_bg: Option<Color>,
     /// Fade ramp for freshly inserted posts, brightest first.
@@ -70,7 +72,12 @@ fn pick(dark_bg: bool, dark: &str, light: &str) -> Option<Color> {
 const DARK_FRESH: [u8; 9] = [213, 177, 141, 105, 69, 61, 60, 59, 238];
 const LIGHT_FRESH: [u8; 9] = [201, 165, 129, 93, 63, 103, 145, 188, 252];
 
-fn ansi_theme(name: &'static str, sel_bg: Option<Color>, fresh: Vec<Color>) -> Theme {
+fn ansi_theme(
+    name: &'static str,
+    sel_fg: Option<Color>,
+    sel_bg: Option<Color>,
+    fresh: Vec<Color>,
+) -> Theme {
     Theme {
         name,
         text: None,
@@ -80,6 +87,7 @@ fn ansi_theme(name: &'static str, sel_bg: Option<Color>, fresh: Vec<Color>) -> T
         ok: Some(Color::Indexed(2)),
         heading: Some(Color::Indexed(6)),
         accent: Some(Color::Indexed(5)),
+        sel_fg,
         sel_bg,
         fresh,
         color: true,
@@ -92,9 +100,19 @@ impl Theme {
     pub fn named(name: &str, dark_bg: bool, color: bool) -> Theme {
         let name = by_name(name).unwrap_or("auto");
         let mut t = match name {
-            "dark" => ansi_theme("dark", Some(Color::Indexed(236)), idx(&DARK_FRESH)),
-            "light" => ansi_theme("light", Some(Color::Indexed(254)), idx(&LIGHT_FRESH)),
-            "ansi" => ansi_theme("ansi", None, idx(&[13, 5, 8])),
+            "dark" => ansi_theme(
+                "dark",
+                Some(Color::Indexed(255)),
+                Some(Color::Indexed(236)),
+                idx(&DARK_FRESH),
+            ),
+            "light" => ansi_theme(
+                "light",
+                Some(Color::Indexed(232)),
+                Some(Color::Indexed(254)),
+                idx(&LIGHT_FRESH),
+            ),
+            "ansi" => ansi_theme("ansi", None, None, idx(&[13, 5, 8])),
             "dracula" => Theme {
                 name: "dracula",
                 text: Some(hex("#f8f8f2")),
@@ -104,6 +122,7 @@ impl Theme {
                 ok: Some(hex("#50fa7b")),
                 heading: Some(hex("#8be9fd")),
                 accent: Some(hex("#ff79c6")),
+                sel_fg: None,
                 sel_bg: Some(hex("#44475a")),
                 fresh: ["#ff79c6", "#bd93f9", "#6272a4", "#44475a"]
                     .map(hex)
@@ -119,6 +138,7 @@ impl Theme {
                 ok: pick(dark_bg, "#a6e3a1", "#40a02b"),
                 heading: pick(dark_bg, "#89dceb", "#04a5e5"),
                 accent: pick(dark_bg, "#cba6f7", "#8839ef"),
+                sel_fg: None,
                 sel_bg: pick(dark_bg, "#313244", "#ccd0da"),
                 fresh: [
                     ("#f5c2e7", "#ea76cb"),
@@ -136,6 +156,7 @@ impl Theme {
                 let fresh = if dark_bg { DARK_FRESH } else { LIGHT_FRESH };
                 ansi_theme(
                     "auto",
+                    Some(Color::Indexed(if dark_bg { 255 } else { 232 })),
                     Some(Color::Indexed(if dark_bg { 236 } else { 254 })),
                     idx(&fresh),
                 )
@@ -149,6 +170,7 @@ impl Theme {
             t.ok = None;
             t.heading = None;
             t.accent = None;
+            t.sel_fg = None;
             t.sel_bg = None;
             t.color = false;
         }
@@ -186,7 +208,13 @@ impl Theme {
     /// Background of the selected row (reverse video when the theme has none).
     pub fn sel_style(&self) -> Style {
         match self.sel_bg {
-            Some(bg) => self.base().bg(bg),
+            Some(bg) => {
+                let st = self.base().bg(bg);
+                match self.sel_fg {
+                    Some(fg) => st.fg(fg),
+                    None => st,
+                }
+            }
             None => self.base().add_modifier(Modifier::REVERSED),
         }
     }
@@ -325,6 +353,39 @@ mod tests {
             Theme::named("catppuccin", false, true).accent,
             Some(Color::Rgb(0x88, 0x39, 0xef))
         );
+    }
+
+    #[test]
+    fn ansi256_selection_uses_paired_colours() {
+        for (name, dark, fg, bg) in [
+            ("dark", false, 255, 236),
+            ("light", true, 232, 254),
+            ("auto", true, 255, 236),
+            ("auto", false, 232, 254),
+        ] {
+            let t = Theme::named(name, dark, true);
+            assert_eq!(t.sel_fg, Some(Color::Indexed(fg)), "{name} dark={dark}");
+            assert_eq!(t.sel_bg, Some(Color::Indexed(bg)), "{name} dark={dark}");
+            let st = t.sel_style();
+            assert_eq!(st.fg, Some(Color::Indexed(fg)), "{name} dark={dark}");
+            assert_eq!(st.bg, Some(Color::Indexed(bg)), "{name} dark={dark}");
+            let rendered = sgr(st);
+            assert!(
+                rendered.contains(&format!("38;5;{fg}"))
+                    && rendered.contains(&format!("48;5;{bg}")),
+                "{name} dark={dark} rendered {rendered:?}"
+            );
+        }
+        for name in ["ansi", "dracula", "catppuccin"] {
+            assert!(Theme::named(name, true, true).sel_fg.is_none(), "{name}");
+            assert!(Theme::named(name, false, true).sel_fg.is_none(), "{name}");
+        }
+        for name in NAMES {
+            assert!(
+                Theme::named(name, true, false).sel_fg.is_none(),
+                "{name} NO_COLOR"
+            );
+        }
     }
 
     #[test]

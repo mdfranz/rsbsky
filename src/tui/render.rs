@@ -145,15 +145,19 @@ impl FeedApp {
 
         if i == self.cur {
             let sel = th.sel_style();
-            let handle_style = th.heading.map_or(sel, |c| sel.fg(c));
+            let selected_detail = if th.sel_fg.is_none() && th.sel_bg.is_some() {
+                th.heading.map_or(sel, |c| sel.fg(c))
+            } else {
+                sel
+            };
             let mut spans = vec![
                 span(format!("▸ {gutter}{age_padded} "), sel),
                 span(name_part, sel.add_modifier(Modifier::BOLD)),
-                span(handle_part, handle_style),
+                span(handle_part, selected_detail),
             ];
-            for (j, (text, st)) in tags.iter().enumerate() {
+            for (j, (text, _)) in tags.iter().enumerate() {
                 let style = if Some(j) == written_idx {
-                    sel.patch(*st)
+                    selected_detail.add_modifier(Modifier::ITALIC)
                 } else {
                     sel
                 };
@@ -720,6 +724,72 @@ mod tests {
         render(&b, &mut buf, now());
         assert!(
             buf[(40, 2)]
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn selected_row_uses_paired_fg_and_detail_contrast() {
+        use ratatui::style::Color;
+        let find_col = |row: &str, needle: &str| -> u16 {
+            let idx = row.find(needle).expect(needle);
+            width(&row[..idx]) as u16
+        };
+
+        // dark: explicit paired fg/bg on handle and · written (no heading override)
+        let mut a = app_with(sample(), 70, 24);
+        a.cur = 1;
+        a.theme = Theme::named("dark", false, true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 70, 24));
+        render(&a, &mut buf, now());
+        let rows = buffer_text(&buf);
+        let handle_x = find_col(&rows[5], "(@carol.test)");
+        let written_x = find_col(&rows[5], "· written 5h ago");
+        assert_eq!(buf[(handle_x, 5)].style().fg, Some(Color::Indexed(255)));
+        assert_eq!(buf[(handle_x, 5)].style().bg, Some(Color::Indexed(236)));
+        assert_eq!(buf[(written_x, 5)].style().fg, Some(Color::Indexed(255)));
+        assert_eq!(buf[(written_x, 5)].style().bg, Some(Color::Indexed(236)));
+        assert!(
+            buf[(written_x, 5)]
+                .style()
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
+
+        // light: explicit paired fg/bg on handle and · written
+        a.theme = Theme::named("light", true, true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 70, 24));
+        render(&a, &mut buf, now());
+        assert_eq!(buf[(handle_x, 5)].style().fg, Some(Color::Indexed(232)));
+        assert_eq!(buf[(handle_x, 5)].style().bg, Some(Color::Indexed(254)));
+        assert_eq!(buf[(written_x, 5)].style().fg, Some(Color::Indexed(232)));
+        assert_eq!(buf[(written_x, 5)].style().bg, Some(Color::Indexed(254)));
+
+        // dracula: sel_fg is None and sel_bg is Some, so detail uses heading fg
+        let drac = Theme::named("dracula", true, true);
+        a.theme = drac.clone();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 70, 24));
+        render(&a, &mut buf, now());
+        assert_eq!(buf[(handle_x, 5)].style().fg, drac.heading);
+        assert_eq!(buf[(handle_x, 5)].style().bg, drac.sel_bg);
+        assert_eq!(buf[(written_x, 5)].style().fg, drac.heading);
+        assert_eq!(buf[(written_x, 5)].style().bg, drac.sel_bg);
+        assert!(
+            buf[(written_x, 5)]
+                .style()
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
+
+        // ansi: sel_bg is None (reverse video), so heading fg is not forced
+        a.theme = Theme::named("ansi", true, true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 70, 24));
+        render(&a, &mut buf, now());
+        assert_eq!(buf[(handle_x, 5)].style().fg, Some(Color::Reset));
+        assert!(
+            buf[(handle_x, 5)]
                 .style()
                 .add_modifier
                 .contains(Modifier::REVERSED)
