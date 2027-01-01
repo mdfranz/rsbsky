@@ -190,6 +190,26 @@ impl FeedApp {
         vec![line, second]
     }
 
+    /// Cached version of [`render_post`], keyed by `(created_at, text, quote, cw, full)` and
+    /// cleared when the terminal width changes.
+    pub fn render_post_cached(&self, p: &Post, cw: i64, full: bool, now: Now) -> Vec<PLine> {
+        let key = super::feed::PostClipKey {
+            created_at: p.created_at.clone(),
+            text: p.text.clone(),
+            quote: p.quote.clone(),
+            cw,
+            full,
+        };
+        if let Some(lines) = self.post_clips.borrow().get(&key) {
+            return lines.clone();
+        }
+        let lines = self.render_post(p, cw, full, now);
+        if !p.created_at.is_empty() || !p.text.is_empty() {
+            self.post_clips.borrow_mut().insert(key, lines.clone());
+        }
+        lines
+    }
+
     /// The post being looked at: a heading and an accent bar down its side.
     pub fn current_post(
         &self,
@@ -201,7 +221,7 @@ impl FeedApp {
     ) -> Vec<PLine> {
         let th = &self.theme;
         let mut lines = vec![PLine::text(format!("▸ {title}"), th.heading_style())];
-        for mut l in self.render_post(p, (cw - 2).max(10), true, now) {
+        for mut l in self.render_post_cached(p, (cw - 2).max(10), true, now) {
             if l.is_empty() {
                 continue;
             }
@@ -244,7 +264,7 @@ impl FeedApp {
                     if post.created_at == cur.created_at && post.text == cur.text {
                         continue;
                     }
-                    lines.extend(self.render_post(post, cw, false, now));
+                    lines.extend(self.render_post_cached(post, cw, false, now));
                 }
             }
         }

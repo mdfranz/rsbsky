@@ -39,6 +39,8 @@ pub const QUOTE_LINES: usize = 2;
 pub const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 /// Recent posts fetched for the author panel.
 pub const RECENT_POSTS: usize = 25;
+/// How long a fetched profile or recent-posts list stays fresh before revisiting triggers a refresh.
+pub const PROFILE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Gap between the profile and post panels.
 pub const PANEL_GAP: i64 = 4;
 /// Items closer than this to the end of the list trigger loading the next page.
@@ -123,11 +125,13 @@ pub enum Msg {
     /// A profile requested with [`Effect::FetchProfile`].
     Profile {
         did: String,
+        req: u64,
         result: Result<Box<Profile>, String>,
     },
     /// The author's recent posts requested with [`Effect::FetchProfile`].
     Posts {
         did: String,
+        req: u64,
         result: Result<Vec<Post>, String>,
     },
     /// A remote action requested with [`Effect::Act`] finished.
@@ -160,9 +164,11 @@ pub enum Effect {
     /// Send [`Msg::AnimTick`] after [`ANIM_TICK`].
     ScheduleAnim,
     Audit(Box<AuditEvent>),
-    /// Fetch the profile and recent posts of `did` (results: [`Msg::Profile`], [`Msg::Posts`]).
+    /// Fetch the profile and/or recent posts of `did` (results: [`Msg::Profile`], [`Msg::Posts`]).
     FetchProfile {
         did: String,
+        profile_req: Option<u64>,
+        posts_req: Option<u64>,
     },
     /// Perform the remote half of a decision (answered with [`Msg::Act`]).
     Act(Box<ActRequest>),
@@ -212,6 +218,16 @@ pub enum PostsSlot {
 pub(super) struct Clipped {
     pub text: Vec<String>,
     pub quote: Vec<String>,
+}
+
+/// Cache key for rendered post-view lines at a given panel width.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PostClipKey {
+    pub created_at: String,
+    pub text: String,
+    pub quote: String,
+    pub cw: i64,
+    pub full: bool,
 }
 
 pub struct FeedApp {
@@ -277,6 +293,10 @@ pub struct FeedApp {
     // detail view
     pub profiles: HashMap<String, ProfileSlot>,
     pub posts: HashMap<String, PostsSlot>,
+    pub profile_at: HashMap<String, Instant>,
+    pub posts_at: HashMap<String, Instant>,
+    pub profile_req_ids: HashMap<String, u64>,
+    pub posts_req_ids: HashMap<String, u64>,
     /// Right-panel scroll offset.
     pub scroll: usize,
     /// The link picker, while open.
@@ -295,6 +315,7 @@ pub struct FeedApp {
     /// Outstanding check.
     check_req: Option<u64>,
     pub(super) clips: RefCell<HashMap<(String, i64), Clipped>>,
+    pub(super) post_clips: RefCell<HashMap<PostClipKey, Vec<PLine>>>,
 }
 
 impl FeedApp {
@@ -362,6 +383,10 @@ impl FeedApp {
             busy: false,
             profiles: HashMap::new(),
             posts: HashMap::new(),
+            profile_at: HashMap::new(),
+            posts_at: HashMap::new(),
+            profile_req_ids: HashMap::new(),
+            posts_req_ids: HashMap::new(),
             scroll: 0,
             picking: None,
             pick_index: 0,
@@ -374,6 +399,7 @@ impl FeedApp {
             page_req: None,
             check_req: None,
             clips: RefCell::new(HashMap::new()),
+            post_clips: RefCell::new(HashMap::new()),
         }
     }
 
@@ -679,20 +705,56 @@ impl FeedApp {
         self.scroll = self.scroll.min(max);
     }
 
-    fn fetch_profile_if_missing(&mut self, did: String) -> Option<Effect> {
-        if self.profiles.contains_key(&did) && self.posts.contains_key(&did) {
+    fn fetch_profile_if_needed(&mut self, did: String, now: Now) -> Option<Effect> {
+        let need_profile = match self.profiles.get(&did) {
+            None => true,
+            Some(ProfileSlot::Loading) => false,
+            Some(ProfileSlot::Loaded(_)) => self
+                .profile_at
+                .get(&did)
+                .is_some_and(|t| now.mono.saturating_duration_since(*t) >= PROFILE_CACHE_TTL),
+        };
+        let profile_req = need_profile.then(|| {
+            // Preserve any Loaded profile while a background TTL refresh is in flight.
+            self.profiles
+                .entry(did.clone())
+                .or_insert(ProfileSlot::Loading);
+            self.profile_at.insert(did.clone(), now.mono);
+            let id = self.id();
+            self.profile_req_ids.insert(did.clone(), id);
+            id
+        });
+
+        let need_posts = match self.posts.get(&did) {
+            None => true,
+            Some(PostsSlot::Loading) => false,
+            Some(PostsSlot::Loaded(_)) => self
+                .posts_at
+                .get(&did)
+                .is_some_and(|t| now.mono.saturating_duration_since(*t) >= PROFILE_CACHE_TTL),
+        };
+        let posts_req = need_posts.then(|| {
+            // Preserve any Loaded posts while a background TTL refresh is in flight.
+            self.posts.entry(did.clone()).or_insert(PostsSlot::Loading);
+            self.posts_at.insert(did.clone(), now.mono);
+            let id = self.id();
+            self.posts_req_ids.insert(did.clone(), id);
+            id
+        });
+
+        if profile_req.is_none() && posts_req.is_none() {
             return None;
         }
-        self.profiles
-            .entry(did.clone())
-            .or_insert(ProfileSlot::Loading);
-        self.posts.entry(did.clone()).or_insert(PostsSlot::Loading);
-        Some(Effect::FetchProfile { did })
+        Some(Effect::FetchProfile {
+            did,
+            profile_req,
+            posts_req,
+        })
     }
 
     /// Profile and recent posts for the current and next author (follows browser, candidates
     /// tab, or detail view).
-    pub fn prefetch(&mut self) -> Vec<Effect> {
+    pub fn prefetch(&mut self, now: Now) -> Vec<Effect> {
         let dids: Vec<String> = if let Some(b) = &self.follows {
             (b.selected..=b.selected + 1)
                 .filter_map(|i| b.accounts.get(i).map(|p| p.did.clone()))
@@ -709,7 +771,7 @@ impl FeedApp {
             }
         };
         dids.into_iter()
-            .filter_map(|did| self.fetch_profile_if_missing(did))
+            .filter_map(|did| self.fetch_profile_if_needed(did, now))
             .collect()
     }
 
@@ -750,7 +812,7 @@ impl FeedApp {
         if self.pending.is_some() {
             // the remote action is done; only the local save is outstanding
             return match (key.code, self.pending.clone()) {
-                (KeyCode::Char('r'), Some(msg)) => self.apply_act(msg),
+                (KeyCode::Char('r'), Some(msg)) => self.apply_act(msg, now),
                 _ => Vec::new(),
             };
         }
@@ -768,7 +830,7 @@ impl FeedApp {
             KeyCode::Char('i') if self.has_timeline => return self.open_images(),
             KeyCode::Char('R') if self.has_timeline => {
                 let mut effects = self.refresh_key(now);
-                effects.extend(self.prefetch());
+                effects.extend(self.prefetch(now));
                 return effects;
             }
             KeyCode::Tab if self.tabs.len() > 1 => {
@@ -776,7 +838,7 @@ impl FeedApp {
                 self.scroll = 0;
                 self.status.clear();
                 self.err = None;
-                return self.prefetch();
+                return self.prefetch(now);
             }
             _ => {}
         }
@@ -812,7 +874,7 @@ impl FeedApp {
             self.scroll = 0;
             self.status.clear();
             self.err = None;
-            return self.prefetch();
+            return self.prefetch(now);
         }
         match code {
             KeyCode::Enter if self.has_timeline => {
@@ -887,7 +949,7 @@ impl FeedApp {
             self.ensure_visible();
         }
         let mut effects = self.maybe_load_more();
-        effects.extend(self.prefetch());
+        effects.extend(self.prefetch(now));
         effects
     }
 
@@ -970,7 +1032,7 @@ impl FeedApp {
             self.scroll = 0;
             self.status.clear();
             self.err = None;
-            let mut effects = self.prefetch();
+            let mut effects = self.prefetch(now);
             if need_more {
                 effects.extend(self.load_follows());
             }
@@ -983,7 +1045,7 @@ impl FeedApp {
                 self.scroll = 0;
             }
             KeyCode::Char('R') => {
-                let mut effects = self.prefetch();
+                let mut effects = self.prefetch(now);
                 let need_load = self
                     .follows
                     .as_ref()
@@ -1173,7 +1235,7 @@ impl FeedApp {
         self.new_gap = false;
         self.ensure_visible();
         let mut effects = self.schedule_anim();
-        effects.extend(self.prefetch());
+        effects.extend(self.prefetch(now));
         effects
     }
 
@@ -1217,11 +1279,12 @@ impl FeedApp {
                     }
                     Err(e) => self.err = Some(e),
                 }
-                self.prefetch()
+                self.prefetch(now)
             }
             Msg::Resize(w, h) => {
                 if w != self.width {
                     self.clips.borrow_mut().clear(); // wrapped for the old width
+                    self.post_clips.borrow_mut().clear(); // wrapped for the old width
                 }
                 self.width = w;
                 self.height = h;
@@ -1247,33 +1310,47 @@ impl FeedApp {
                 self.schedule_anim()
             }
             Msg::RefreshTick => self.start_check(false),
-            Msg::Profile { did, result } => {
+            Msg::Profile { did, req, result } => {
+                if req != 0 && self.profile_req_ids.get(&did).copied() != Some(req) {
+                    return Vec::new();
+                }
                 match result {
                     Ok(p) => {
-                        self.profiles.insert(did, ProfileSlot::Loaded(p));
+                        self.profiles.insert(did.clone(), ProfileSlot::Loaded(p));
+                        self.profile_at.insert(did, now.mono);
                     }
                     Err(e) => {
-                        self.profiles.remove(&did);
+                        if matches!(self.profiles.get(&did), Some(ProfileSlot::Loading)) {
+                            self.profiles.remove(&did);
+                            self.profile_at.remove(&did);
+                        }
                         self.err = Some(e);
                     }
                 }
                 self.clamp_scroll(now);
                 Vec::new()
             }
-            Msg::Posts { did, result } => {
+            Msg::Posts { did, req, result } => {
+                if req != 0 && self.posts_req_ids.get(&did).copied() != Some(req) {
+                    return Vec::new();
+                }
                 match result {
                     Ok(p) => {
-                        self.posts.insert(did, PostsSlot::Loaded(p));
+                        self.posts.insert(did.clone(), PostsSlot::Loaded(p));
+                        self.posts_at.insert(did, now.mono);
                     }
                     Err(e) => {
-                        self.posts.remove(&did);
+                        if matches!(self.posts.get(&did), Some(PostsSlot::Loading)) {
+                            self.posts.remove(&did);
+                            self.posts_at.remove(&did);
+                        }
                         self.err = Some(e);
                     }
                 }
                 self.clamp_scroll(now);
                 Vec::new()
             }
-            Msg::Act(msg) => self.apply_act(*msg),
+            Msg::Act(msg) => self.apply_act(*msg, now),
             Msg::FollowsPage { req, result } => {
                 let Some(b) = self.follows.as_mut().filter(|b| b.req == req) else {
                     return Vec::new();
@@ -1286,7 +1363,7 @@ impl FeedApp {
                         b.cursor = cursor;
                         b.loaded = true;
                         self.err = None;
-                        return self.prefetch();
+                        return self.prefetch(now);
                     }
                 }
                 Vec::new()
@@ -1317,7 +1394,7 @@ impl FeedApp {
                         self.ensure_visible();
                     }
                 }
-                self.prefetch()
+                self.prefetch(now)
             }
             Msg::Check { id, manual, result } => {
                 if self.check_req != Some(id) {
@@ -2097,7 +2174,7 @@ mod tests {
     fn fetches(eff: &[Effect]) -> Vec<String> {
         eff.iter()
             .filter_map(|e| {
-                if let Effect::FetchProfile { did } = e {
+                if let Effect::FetchProfile { did, .. } = e {
                     Some(did.clone())
                 } else {
                     None
@@ -2195,6 +2272,7 @@ mod tests {
         a.on_msg(
             Msg::Profile {
                 did: "did:a0".into(),
+                req: a.profile_req_ids["did:a0"],
                 result: Ok(Box::new(p)),
             },
             now,
@@ -2202,6 +2280,7 @@ mod tests {
         a.on_msg(
             Msg::Posts {
                 did: "did:a0".into(),
+                req: a.posts_req_ids["did:a0"],
                 result: Ok(vec![]),
             },
             now,
@@ -2222,6 +2301,7 @@ mod tests {
         a.on_msg(
             Msg::Profile {
                 did: "did:a1".into(),
+                req: a.profile_req_ids["did:a1"],
                 result: Err("boom".into()),
             },
             now,
@@ -3173,7 +3253,7 @@ mod tests {
         );
         assert!(
             eff.iter()
-                .any(|e| matches!(e, Effect::FetchProfile { did } if did == "did:f2")),
+                .any(|e| matches!(e, Effect::FetchProfile { did, .. } if did == "did:f2")),
             "{eff:?}"
         );
         // ...but only once while that page is in flight
@@ -3282,6 +3362,7 @@ mod tests {
         a.on_msg(
             Msg::Profile {
                 did: "did:f0".into(),
+                req: a.profile_req_ids["did:f0"],
                 result: Err("profile down".into()),
             },
             now,
@@ -3297,6 +3378,7 @@ mod tests {
         a.on_msg(
             Msg::Profile {
                 did: "did:f1".into(),
+                req: a.profile_req_ids["did:f1"],
                 result: Err("next profile down".into()),
             },
             now,
@@ -3799,5 +3881,413 @@ mod tests {
                 "q quit"
             ]
         );
+    }
+
+    // ---------------------------------------------------------------- Phase 5: request IDs, TTL & wrap cache
+
+    #[test]
+    fn stale_profile_and_posts_responses_are_ignored() {
+        let mut a = with_authors(2);
+        let t0 = Now::current();
+        let eff = a.on_key(key(KeyCode::Right), t0);
+        let Some((did, p_req, q_req)) = eff.iter().find_map(|e| match e {
+            Effect::FetchProfile {
+                did,
+                profile_req: Some(p_req),
+                posts_req: Some(q_req),
+            } if did == "did:a0" => Some((did.clone(), *p_req, *q_req)),
+            _ => None,
+        }) else {
+            panic!("expected FetchProfile for did:a0, got {eff:?}");
+        };
+        assert_eq!(did, "did:a0");
+
+        // Wrong request ID and unrequested DID are ignored for both Ok and Err.
+        let bogus_profile = Profile {
+            did: "did:a0".into(),
+            handle: "wrong.test".into(),
+            ..Default::default()
+        };
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: p_req + 10,
+                result: Ok(Box::new(bogus_profile)),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: p_req + 10,
+                result: Err("stale err".into()),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Profile {
+                did: "did:unknown".into(),
+                req: 1,
+                result: Err("unknown err".into()),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: q_req + 10,
+                result: Ok(vec![Post {
+                    text: "stale".into(),
+                    ..Default::default()
+                }]),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: q_req + 10,
+                result: Err("stale posts err".into()),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:unknown".into(),
+                req: 1,
+                result: Err("unknown posts err".into()),
+            },
+            t0,
+        );
+        assert!(matches!(
+            a.profiles.get("did:a0"),
+            Some(ProfileSlot::Loading)
+        ));
+        assert!(matches!(a.posts.get("did:a0"), Some(PostsSlot::Loading)));
+        assert!(!a.profiles.contains_key("did:unknown"));
+        assert!(!a.posts.contains_key("did:unknown"));
+        assert!(a.err.is_none());
+
+        // Matching request IDs populate the cache.
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: p_req,
+                result: Ok(Box::new(Profile {
+                    did: "did:a0".into(),
+                    handle: "fresh.test".into(),
+                    ..Default::default()
+                })),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: q_req,
+                result: Ok(vec![Post {
+                    text: "fresh post".into(),
+                    ..Default::default()
+                }]),
+            },
+            t0,
+        );
+        assert_eq!(a.subject().unwrap().handle, "fresh.test");
+
+        // Trigger a TTL refresh, then verify the superseded IDs are rejected.
+        let t1 = t0.plus(PROFILE_CACHE_TTL);
+        let eff = a.prefetch(t1);
+        let Some(Effect::FetchProfile {
+            profile_req: Some(p_req2),
+            posts_req: Some(q_req2),
+            ..
+        }) = eff.first().cloned()
+        else {
+            panic!("expected TTL refresh, got {eff:?}");
+        };
+        assert_ne!(p_req2, p_req);
+        assert_ne!(q_req2, q_req);
+
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: p_req,
+                result: Ok(Box::new(Profile {
+                    did: "did:a0".into(),
+                    handle: "superseded.test".into(),
+                    ..Default::default()
+                })),
+            },
+            t1,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: q_req,
+                result: Err("superseded err".into()),
+            },
+            t1,
+        );
+        assert_eq!(a.subject().unwrap().handle, "fresh.test");
+        assert!(a.err.is_none());
+    }
+
+    #[test]
+    fn profile_and_posts_fetch_independently_on_partial_failure() {
+        let mut a = with_authors(1);
+        let now = Now::current();
+        a.on_key(key(KeyCode::Right), now);
+        let p1 = a.profile_req_ids["did:a0"];
+        let q1 = a.posts_req_ids["did:a0"];
+
+        // Profile fails while posts is still in flight -> only profile is retried.
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: p1,
+                result: Err("profile failed".into()),
+            },
+            now,
+        );
+        let eff = a.prefetch(now);
+        assert_eq!(eff.len(), 1);
+        let Effect::FetchProfile {
+            did,
+            profile_req,
+            posts_req,
+        } = &eff[0]
+        else {
+            panic!("{eff:?}");
+        };
+        assert_eq!(did, "did:a0");
+        assert!(profile_req.is_some() && *profile_req != Some(p1));
+        assert!(posts_req.is_none(), "in-flight posts must not duplicate");
+
+        // Now deliver profile ok and fail posts -> only posts is retried.
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: profile_req.unwrap(),
+                result: Ok(Box::new(Profile {
+                    did: "did:a0".into(),
+                    handle: "ok.test".into(),
+                    ..Default::default()
+                })),
+            },
+            now,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: q1,
+                result: Err("posts failed".into()),
+            },
+            now,
+        );
+        let eff = a.prefetch(now);
+        assert_eq!(eff.len(), 1);
+        let Effect::FetchProfile {
+            profile_req,
+            posts_req,
+            ..
+        } = &eff[0]
+        else {
+            panic!("{eff:?}");
+        };
+        assert!(profile_req.is_none(), "loaded fresh profile not refetched");
+        assert!(posts_req.is_some() && *posts_req != Some(q1));
+    }
+
+    #[test]
+    fn profile_and_posts_cache_refreshes_after_ttl_without_clearing_loaded_data() {
+        let mut a = with_authors(1);
+        let t0 = Now::current();
+        a.on_key(key(KeyCode::Right), t0);
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: a.profile_req_ids["did:a0"],
+                result: Ok(Box::new(Profile {
+                    did: "did:a0".into(),
+                    handle: "v1.test".into(),
+                    ..Default::default()
+                })),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: a.posts_req_ids["did:a0"],
+                result: Ok(vec![Post {
+                    text: "v1 post".into(),
+                    ..Default::default()
+                }]),
+            },
+            t0,
+        );
+
+        // Just before TTL expiry: no refresh.
+        assert!(
+            a.prefetch(t0.plus(Duration::from_secs(4 * 60 + 59)))
+                .is_empty()
+        );
+
+        // At TTL expiry: triggers refresh while preserving existing Loaded data.
+        let t1 = t0.plus(PROFILE_CACHE_TTL);
+        let eff = a.prefetch(t1);
+        assert_eq!(eff.len(), 1);
+        let Effect::FetchProfile {
+            profile_req: Some(p2),
+            posts_req: Some(q2),
+            ..
+        } = eff[0]
+        else {
+            panic!("{eff:?}");
+        };
+        assert!(!a.needs_spin(), "loaded data stays visible, no spinner");
+        assert_eq!(a.subject().unwrap().handle, "v1.test");
+        assert!(
+            matches!(a.posts.get("did:a0"), Some(PostsSlot::Loaded(pp)) if pp[0].text == "v1 post")
+        );
+
+        // Revisiting immediately while refresh is in flight sends no duplicate request.
+        assert!(a.prefetch(t1).is_empty());
+
+        // If the background TTL refresh fails, Loaded data stays intact and err is surfaced.
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: p2,
+                result: Err("refresh boom".into()),
+            },
+            t1,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: q2,
+                result: Err("posts boom".into()),
+            },
+            t1,
+        );
+        assert_eq!(a.err.as_deref(), Some("posts boom"));
+        assert_eq!(a.subject().unwrap().handle, "v1.test");
+        assert!(
+            matches!(a.posts.get("did:a0"), Some(PostsSlot::Loaded(pp)) if pp[0].text == "v1 post")
+        );
+
+        // After another TTL interval, refresh runs again and Ok replaces Loaded data & timestamp.
+        let t2 = t1.plus(PROFILE_CACHE_TTL);
+        let eff = a.prefetch(t2);
+        let Effect::FetchProfile {
+            profile_req: Some(p3),
+            posts_req: Some(q3),
+            ..
+        } = eff[0]
+        else {
+            panic!("{eff:?}");
+        };
+        let t3 = t2.plus(Duration::from_secs(2));
+        a.on_msg(
+            Msg::Profile {
+                did: "did:a0".into(),
+                req: p3,
+                result: Ok(Box::new(Profile {
+                    did: "did:a0".into(),
+                    handle: "v2.test".into(),
+                    ..Default::default()
+                })),
+            },
+            t3,
+        );
+        a.on_msg(
+            Msg::Posts {
+                did: "did:a0".into(),
+                req: q3,
+                result: Ok(vec![Post {
+                    text: "v2 post".into(),
+                    ..Default::default()
+                }]),
+            },
+            t3,
+        );
+        assert_eq!(a.subject().unwrap().handle, "v2.test");
+        assert!(
+            matches!(a.posts.get("did:a0"), Some(PostsSlot::Loaded(pp)) if pp[0].text == "v2 post")
+        );
+        assert_eq!(a.profile_at["did:a0"], t3.mono);
+        assert_eq!(a.posts_at["did:a0"], t3.mono);
+    }
+
+    #[test]
+    fn post_view_wrap_cache_reuses_lines_and_clears_on_width_change() {
+        let mut a = with_authors(1);
+        let now = Now::current();
+        a.items[0].post.created_at = (now.wall - chrono::Duration::minutes(5)).to_rfc3339();
+        a.items[0].post.text = "Current post body text that wraps cleanly".into();
+        a.in_post = true;
+        a.posts.insert(
+            "did:a0".into(),
+            PostsSlot::Loaded(vec![
+                Post {
+                    created_at: (now.wall - chrono::Duration::hours(2)).to_rfc3339(),
+                    text: "Recent post body text".into(),
+                    ..Default::default()
+                },
+                Post::default(), // empty post must not be cached
+            ]),
+        );
+
+        let rw = a.panel_widths().1;
+        let lines1 = a.post_right(rw, now);
+        assert!(!lines1.is_empty());
+        assert_eq!(
+            a.post_clips.borrow().len(),
+            2,
+            "full=true and full=false cached"
+        );
+        assert!(
+            a.post_clips
+                .borrow()
+                .keys()
+                .any(|k| k.full && k.cw == rw - 2)
+        );
+        assert!(a.post_clips.borrow().keys().any(|k| !k.full && k.cw == rw));
+
+        // Height-only resize keeps post_clips intact.
+        let prev_w = a.width;
+        a.on_msg(Msg::Resize(prev_w, 55), now);
+        assert_eq!(a.post_clips.borrow().len(), 2);
+
+        // Empty post directly rendered is not inserted into post_clips.
+        let _ = a.render_post_cached(&Post::default(), rw, false, now);
+        assert_eq!(a.post_clips.borrow().len(), 2);
+
+        // Cached entry is reused on repeat calls even if rendered with a different `now`.
+        let cached = a.render_post_cached(
+            &a.items[0].post,
+            rw - 2,
+            true,
+            now.plus(Duration::from_secs(3600)),
+        );
+        assert_eq!(cached[0].plain(), "5m ago");
+
+        // Width change clears old post_clips; clamp_scroll re-renders at the new panel width.
+        let new_w = prev_w + 10;
+        a.on_msg(Msg::Resize(new_w, 55), now);
+        let new_rw = a.panel_widths().1;
+        assert!(
+            a.post_clips
+                .borrow()
+                .keys()
+                .all(|k| k.cw == new_rw || k.cw == new_rw - 2),
+            "old width keys cleared: {:?}",
+            a.post_clips.borrow().keys().collect::<Vec<_>>()
+        );
+        assert_eq!(a.post_clips.borrow().len(), 2);
+        let _ = a.post_right(60, now);
+        assert!(a.post_clips.borrow().keys().any(|k| k.full && k.cw == 58));
+        assert!(a.post_clips.borrow().keys().any(|k| !k.full && k.cw == 60));
     }
 }
