@@ -54,6 +54,39 @@ impl App {
         }
     }
 
+    /// Adds the authors of reposts in `items` that are new to you to `list` (each once,
+    /// appended at the end so an account being reviewed does not move) and records in `rc`
+    /// who reposted them, in first-seen order.
+    pub fn merge_repost_candidates(
+        &self,
+        list: &mut Vec<Profile>,
+        rc: &mut HashMap<String, RepostCtx>,
+        items: &[FeedItem],
+        backlog: bool,
+    ) {
+        for it in items {
+            if it.by.is_empty() || !self.is_new(&it.author, backlog) {
+                continue;
+            }
+            let cur = rc.entry(it.author.did.clone()).or_insert_with(|| {
+                list.push(it.author.clone());
+                let mut post = it.post.clone();
+                post.repost = false; // shown as the original post, under "Reposted by"
+                let mut item = it.clone();
+                item.by.clear();
+                item.post.repost = false;
+                RepostCtx {
+                    post,
+                    item,
+                    by: Vec::new(),
+                }
+            });
+            if !cur.by.contains(&it.by) {
+                cur.by.push(it.by.clone());
+            }
+        }
+    }
+
     /// The original authors of reposts in your timeline that are new to you, in order of
     /// first appearance (newest first), each once.
     pub async fn feed_candidates(
@@ -61,28 +94,43 @@ impl App {
         pages: usize,
         backlog: bool,
     ) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
-        let reposts = self.client.get_timeline_reposts(pages).await?;
-        let mut out = Vec::new();
+        self.feed_candidates_inner(pages, backlog, None).await
+    }
+
+    /// Like [`App::feed_candidates`], reusing an already-fetched first timeline page (and
+    /// its next cursor) instead of requesting page 1 again.
+    pub async fn feed_candidates_from(
+        &self,
+        first: Vec<FeedItem>,
+        next: String,
+        pages: usize,
+        backlog: bool,
+    ) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
+        self.feed_candidates_inner(pages, backlog, Some((first, next)))
+            .await
+    }
+
+    async fn feed_candidates_inner(
+        &self,
+        pages: usize,
+        backlog: bool,
+        mut first: Option<(Vec<FeedItem>, String)>,
+    ) -> Result<(Vec<Profile>, HashMap<String, RepostCtx>), Error> {
+        let mut list = Vec::new();
         let mut rc: HashMap<String, RepostCtx> = HashMap::new();
-        for r in reposts {
-            if !self.is_new(&r.author, backlog) {
-                continue;
+        let mut cursor = String::new();
+        for _ in 0..pages.max(1) {
+            let (items, next) = match first.take() {
+                Some(page) => page,
+                None => self.client.get_timeline(&cursor, 100).await?,
+            };
+            self.merge_repost_candidates(&mut list, &mut rc, &items, backlog);
+            if next.is_empty() || items.is_empty() {
+                break;
             }
-            let cur = rc.entry(r.author.did.clone()).or_insert_with(|| {
-                out.push(r.author.clone());
-                let mut post = r.post.clone();
-                post.repost = false; // shown as the original post, under "Reposted by"
-                RepostCtx {
-                    post,
-                    item: r.item.clone(),
-                    by: Vec::new(),
-                }
-            });
-            if !cur.by.contains(&r.by.handle) {
-                cur.by.push(r.by.handle.clone());
-            }
+            cursor = next;
         }
-        Ok((out, rc))
+        Ok((list, rc))
     }
 }
 
@@ -165,5 +213,205 @@ mod tests {
         let mut b = p("did:b");
         b.viewer.blocking = "at://x".into();
         assert!(!a.is_new(&b, true));
+    }
+
+    fn repost_item(author_did: &str, author_handle: &str, by: &str, text: &str) -> FeedItem {
+        FeedItem {
+            uri: format!("at://{author_did}/app.bsky.feed.post/1"),
+            by: by.into(),
+            author: Profile {
+                did: author_did.into(),
+                handle: author_handle.into(),
+                ..Default::default()
+            },
+            post: Post {
+                text: text.into(),
+                repost: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn merge_repost_candidates_appends_new_authors_preserves_order_and_dedupes_reposters() {
+        let a = app();
+        let mut followed = p("did:followed");
+        followed.viewer.following = "at://x".into();
+        let mut blocked = p("did:blocked");
+        blocked.viewer.blocking = "at://x".into();
+
+        let batch1 = vec![
+            repost_item("did:a", "a.test", "", "not a repost"),
+            repost_item("did:me", "me.test", "r1.test", "self"),
+            FeedItem {
+                author: followed,
+                by: "r1.test".into(),
+                ..Default::default()
+            },
+            FeedItem {
+                author: blocked,
+                by: "r1.test".into(),
+                ..Default::default()
+            },
+            repost_item("did:kept", "kept.test", "r1.test", "kept"),
+            repost_item("did:skip", "skip.test", "r1.test", "skipped"),
+            repost_item("did:a", "a.test", "r1.test", "first post by A"),
+            repost_item("did:a", "a.test", "r1.test", "duplicate reposter"),
+            repost_item("did:a", "a.test", "r2.test", "second post by A"),
+        ];
+
+        let mut list = Vec::new();
+        let mut rc = HashMap::new();
+        a.merge_repost_candidates(&mut list, &mut rc, &batch1, false);
+        assert_eq!(
+            list.iter().map(|p| p.did.as_str()).collect::<Vec<_>>(),
+            ["did:a"]
+        );
+        assert_eq!(rc["did:a"].by, vec!["r1.test", "r2.test"]);
+        assert_eq!(rc["did:a"].post.text, "first post by A");
+        assert!(!rc["did:a"].post.repost);
+        assert_eq!(rc["did:a"].item.by, "");
+        assert!(!rc["did:a"].item.post.repost);
+
+        // Second batch appends new authors at the end without moving existing indices,
+        // accumulates distinct reposters, and includes skipped authors when backlog=true.
+        let batch2 = vec![
+            repost_item("did:b", "b.test", "r2.test", "post by B"),
+            repost_item("did:a", "a.test", "r3.test", "third post by A"),
+            repost_item("did:a", "a.test", "r2.test", "repeat r2"),
+            repost_item("did:skip", "skip.test", "r1.test", "skipped"),
+        ];
+        a.merge_repost_candidates(&mut list, &mut rc, &batch2, true);
+        assert_eq!(
+            list.iter().map(|p| p.did.as_str()).collect::<Vec<_>>(),
+            ["did:a", "did:b", "did:skip"]
+        );
+        assert_eq!(rc["did:a"].by, vec!["r1.test", "r2.test", "r3.test"]);
+        assert_eq!(rc["did:a"].post.text, "first post by A");
+        assert_eq!(rc["did:b"].by, vec!["r2.test"]);
+        assert_eq!(rc["did:skip"].by, vec!["r1.test"]);
+    }
+
+    fn feed_entry_json(did: &str, handle: &str, by: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "post": {
+                "uri": format!("at://{did}/app.bsky.feed.post/1"),
+                "cid": "c1",
+                "author": { "did": did, "handle": handle },
+                "record": { "text": text, "createdAt": "2026-01-01T00:00:00Z" }
+            },
+            "reason": {
+                "$type": "app.bsky.feed.defs#reasonRepost",
+                "by": { "did": format!("did:{by}"), "handle": by },
+                "indexedAt": "2026-01-01T00:01:00Z"
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn feed_candidates_from_reuses_page_one_and_fetches_remaining_pages() {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param("limit", "100"))
+            .and(query_param("cursor", "p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "cursor": "p3",
+                "feed": [
+                    feed_entry_json("did:a", "a.test", "r2.test", "later A"),
+                    feed_entry_json("did:b", "b.test", "r3.test", "post B"),
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut a = app();
+        a.client = Client::new(&server.uri());
+        a.client.did = "did:me".into();
+
+        let first = vec![repost_item("did:a", "a.test", "r1.test", "first A")];
+        let (list, rc) = a
+            .feed_candidates_from(first.clone(), "p2".into(), 2, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            list.iter().map(|p| p.did.as_str()).collect::<Vec<_>>(),
+            ["did:a", "did:b"]
+        );
+        assert_eq!(rc["did:a"].by, vec!["r1.test", "r2.test"]);
+        assert_eq!(rc["did:b"].by, vec!["r3.test"]);
+
+        // pages = 0 or 1, empty cursor, or empty first page never fetch page 2.
+        for (items, next, pages) in [
+            (first.clone(), "p2", 0),
+            (first.clone(), "p2", 1),
+            (first.clone(), "", 3),
+            (Vec::new(), "p2", 3),
+        ] {
+            let (got, _) = a
+                .feed_candidates_from(items, next.into(), pages, false)
+                .await
+                .unwrap();
+            let expected = if next == "p2" && pages == 3 { 0 } else { 1 };
+            assert_eq!(got.len(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn feed_candidates_fetches_from_page_one_and_stops_on_empty_or_no_cursor() {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param("limit", "100"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "feed": [feed_entry_json("did:a", "a.test", "r1.test", "first A")]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut a = app();
+        a.client = Client::new(&server.uri());
+        a.client.did = "did:me".into();
+        let (list, rc) = a.feed_candidates(3, false).await.unwrap();
+        assert_eq!(
+            list.iter().map(|p| p.did.as_str()).collect::<Vec<_>>(),
+            ["did:a"]
+        );
+        assert_eq!(rc["did:a"].by, vec!["r1.test"]);
+
+        // Empty page with a cursor stops immediately without fetching page 2.
+        let server2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param("limit", "100"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "cursor": "p2",
+                "feed": []
+            })))
+            .expect(1)
+            .mount(&server2)
+            .await;
+        a.client = Client::new(&server2.uri());
+        a.client.did = "did:me".into();
+        let (list, rc) = a.feed_candidates(3, false).await.unwrap();
+        assert!(list.is_empty() && rc.is_empty());
     }
 }
