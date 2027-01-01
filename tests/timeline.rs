@@ -219,6 +219,10 @@ async fn timeline_json_hydrated_fields_and_pagination() {
                 "uri": "https://card.example/post?a=1&b=2",
                 "title": "Card Title"
             },
+            "links": [
+                "https://card.example/post?a=1&b=2",
+                "https://example.com/a?x=1&y=2"
+            ],
             "images": ["https://cdn.example/img1.jpg?fmt=jpg&q=90"],
             "stats": {
                 "likes": 10,
@@ -840,4 +844,165 @@ async fn timeline_empty_author_fails_before_login() {
             "bad={bad:?} stderr={stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn timeline_links_and_has_links_extract_and_dedup_article_urls() {
+    let server = MockServer::start().await;
+    mock_login(&server, 4).await;
+
+    let feed = json!({
+        "feed": [
+            {
+                "post": {
+                    "uri": "at://did:a/app.bsky.feed.post/plain",
+                    "cid": "c1",
+                    "author": {"did": "did:a", "handle": "a.test"},
+                    "record": {"text": "no links here", "createdAt": "2027-01-01T12:00:00Z"}
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:b/app.bsky.feed.post/bskyonly",
+                    "cid": "c2",
+                    "author": {"did": "did:b", "handle": "b.test"},
+                    "record": {
+                        "text": "see https://bsky.app/profile/other.test/post/99",
+                        "createdAt": "2027-01-01T11:50:00Z"
+                    }
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:c/app.bsky.feed.post/card",
+                    "cid": "c3",
+                    "author": {"did": "did:c", "handle": "c.test", "displayName": "Carol"},
+                    "record": {
+                        "text": "big news https://example.com/shared",
+                        "createdAt": "2027-01-01T11:40:00Z",
+                        "embed": {
+                            "$type": "app.bsky.embed.external",
+                            "external": {
+                                "uri": "https://example.com/story?a=1&b=2",
+                                "title": "Main Story"
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                "post": {
+                    "uri": "at://did:d/app.bsky.feed.post/quote",
+                    "cid": "c4",
+                    "author": {"did": "did:d", "handle": "d.test"},
+                    "record": {
+                        "text": "interesting thread",
+                        "createdAt": "2027-01-01T11:30:00Z"
+                    },
+                    "embed": {
+                        "$type": "app.bsky.embed.record#view",
+                        "record": {
+                            "uri": "at://did:q/app.bsky.feed.post/q1",
+                            "author": {"did": "did:q", "handle": "q.test"},
+                            "value": {"text": "duplicate https://example.com/shared and https://example.com/qinline"},
+                            "embeds": [{
+                                "$type": "app.bsky.embed.external#view",
+                                "external": {
+                                    "uri": "https://example.com/quoted-article",
+                                    "title": "Quoted Article"
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getTimeline"))
+        .and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(feed))
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    // --has-links --json excludes posts without external links and populates quote.link & links.
+    let (out, _, _) = run_cli(&server.uri(), &["timeline", "--has-links", "--json"], &[]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let rows = parse_jsonl(&out.stdout);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["uri"], "at://did:c/app.bsky.feed.post/card");
+    assert_eq!(
+        rows[0]["links"],
+        json!([
+            "https://example.com/story?a=1&b=2",
+            "https://example.com/shared"
+        ])
+    );
+    assert_eq!(rows[1]["uri"], "at://did:d/app.bsky.feed.post/quote");
+    assert_eq!(
+        rows[1]["quote"]["link"],
+        json!({"uri": "https://example.com/quoted-article", "title": "Quoted Article"})
+    );
+    assert_eq!(
+        rows[1]["links"],
+        json!([
+            "https://example.com/quoted-article",
+            "https://example.com/shared",
+            "https://example.com/qinline"
+        ])
+    );
+
+    // --links plain text prints deduplicated external URLs in order.
+    let (out, _, _) = run_cli(&server.uri(), &["timeline", "--links"], &[]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "https://example.com/story?a=1&b=2",
+            "https://example.com/shared",
+            "https://example.com/quoted-article",
+            "https://example.com/qinline",
+        ]
+    );
+
+    // --links --json emits metadata per unique URL.
+    let (out, _, _) = run_cli(&server.uri(), &["timeline", "--links", "--json"], &[]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let rows = parse_jsonl(&out.stdout);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows[0],
+        json!({
+            "url": "https://example.com/story?a=1&b=2",
+            "title": "Main Story",
+            "postUrl": "https://bsky.app/profile/c.test/post/card",
+            "author": {"did": "did:c", "handle": "c.test", "displayName": "Carol"},
+            "createdAt": "2027-01-01T11:40:00Z"
+        })
+    );
+    assert_eq!(rows[1]["url"], "https://example.com/shared");
+    assert!(rows[1].get("title").is_none());
+    assert_eq!(rows[2]["url"], "https://example.com/quoted-article");
+    assert_eq!(rows[2]["title"], "Quoted Article");
+
+    // --links -n 2 caps unique emitted URLs.
+    let (out, _, _) = run_cli(&server.uri(), &["timeline", "--links", "-n", "2"], &[]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "https://example.com/story?a=1&b=2",
+            "https://example.com/shared",
+        ]
+    );
 }

@@ -5,7 +5,9 @@ use serde_json::Value;
 
 use super::client::{Client, Error};
 use super::nz;
-use super::post::{Facet, Post, describe_embed, embed_link, expand_links, view_context};
+use super::post::{
+    Facet, Post, describe_embed, embed_link, expand_links, quote_link, view_context,
+};
 use super::profile::Profile;
 
 #[derive(Deserialize, Default)]
@@ -221,6 +223,7 @@ impl FeedEntry {
             ..Default::default()
         };
         (p.quote, p.quote_uri, p.images) = view_context(&self.post.embed);
+        p.quote_link = quote_link(&self.post.embed);
         if !p.quote.is_empty() {
             // the quote text replaces the bare "[quote post]" marker
             p.attach.retain(|s| s != "[quote post]");

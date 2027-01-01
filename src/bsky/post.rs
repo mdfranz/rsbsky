@@ -23,6 +23,8 @@ pub struct Post {
     /// `@handle: text` of a quoted post.
     pub quote: String,
     pub quote_uri: String,
+    /// Link preview card attached to the quoted post, if any.
+    pub quote_link: Option<LinkCard>,
     /// Full-size image URLs.
     pub images: Vec<String>,
     /// For replies: who is being replied to.
@@ -150,7 +152,7 @@ pub fn embed_link(raw: &Option<Value>) -> Option<LinkCard> {
             title: collapse_ws(&e.external.title),
         });
     }
-    if e.ty == "app.bsky.embed.recordWithMedia" {
+    if e.ty.starts_with("app.bsky.embed.recordWithMedia") {
         return embed_link(&e.media);
     }
     None
@@ -213,6 +215,8 @@ struct QuoteRecord {
     author: Profile,
     #[serde(deserialize_with = "nz")]
     value: QuoteValue,
+    #[serde(deserialize_with = "nz")]
+    embeds: Vec<Value>,
     record: Option<Value>,
 }
 
@@ -223,6 +227,24 @@ struct QuoteValue {
     text: String,
     #[serde(deserialize_with = "nz")]
     facets: Vec<Facet>,
+    embed: Option<Value>,
+}
+
+fn unwrap_quote_record(raw: &Option<Value>) -> Option<QuoteRecord> {
+    let v = parse::<ViewEmbed>(raw)?;
+    let mut r = parse::<QuoteRecord>(&v.record)?;
+    if r.author.handle.is_empty() && r.record.is_some() {
+        // recordWithMedia nests the quoted record one level deeper
+        if let Some(inner) = parse::<QuoteRecord>(&r.record) {
+            let uri = if inner.uri.is_empty() {
+                r.uri.clone()
+            } else {
+                inner.uri.clone()
+            };
+            r = QuoteRecord { uri, ..inner };
+        }
+    }
+    (!r.author.handle.is_empty()).then_some(r)
 }
 
 /// Pulls a quoted post (`@handle: text`), its URI and image URLs out of a hydrated embed view.
@@ -241,28 +263,26 @@ pub fn view_context(raw: &Option<Value>) -> (String, String, Vec<String>) {
         // recordWithMedia
         images.extend(view_context(&v.media).2);
     }
-    if let Some(mut r) = parse::<QuoteRecord>(&v.record) {
-        if r.author.handle.is_empty() && r.record.is_some() {
-            // recordWithMedia nests the quoted record one level deeper
-            if let Some(inner) = parse::<QuoteRecord>(&r.record) {
-                let uri = if inner.uri.is_empty() {
-                    r.uri.clone()
-                } else {
-                    inner.uri.clone()
-                };
-                r = QuoteRecord { uri, ..inner };
-            }
-        }
-        if !r.author.handle.is_empty() {
-            quote = format!(
-                "@{}: {}",
-                r.author.handle,
-                expand_links(&r.value.text, &r.value.facets)
-            );
-            quote_uri = r.uri;
-        }
+    if let Some(r) = unwrap_quote_record(raw) {
+        quote = format!(
+            "@{}: {}",
+            r.author.handle,
+            expand_links(&r.value.text, &r.value.facets)
+        );
+        quote_uri = r.uri;
     }
     (quote, quote_uri, images)
+}
+
+/// Pulls a link preview card out of a quoted post inside a hydrated embed view.
+pub fn quote_link(raw: &Option<Value>) -> Option<LinkCard> {
+    let r = unwrap_quote_record(raw)?;
+    for e in &r.embeds {
+        if let Some(card) = embed_link(&Some(e.clone())) {
+            return Some(card);
+        }
+    }
+    embed_link(&r.value.embed)
 }
 
 impl LinkCard {
@@ -437,6 +457,83 @@ mod tests {
         assert_eq!(imgs, vec!["https://img/1"]);
         let blocked = Some(json!({"record":{"uri":"x","author":{"did":"did:x"}}}));
         assert_eq!(view_context(&blocked).0, "");
+    }
+
+    #[test]
+    fn quoted_post_link_card() {
+        // Direct record#view with hydrated embeds array.
+        let direct = Some(json!({
+            "$type": "app.bsky.embed.record#view",
+            "record": {
+                "uri": "at://d/app.bsky.feed.post/1",
+                "author": {"handle": "q.test"},
+                "value": {"text": "check this"},
+                "embeds": [{
+                    "$type": "app.bsky.embed.external#view",
+                    "external": {"uri": "https://example.com/article", "title": " Article  Title "}
+                }]
+            }
+        }));
+        assert_eq!(
+            quote_link(&direct),
+            Some(LinkCard {
+                uri: "https://example.com/article".into(),
+                title: "Article Title".into(),
+            })
+        );
+
+        // Fallback to value.embed when embeds is empty.
+        let from_value = Some(json!({
+            "$type": "app.bsky.embed.record#view",
+            "record": {
+                "uri": "at://d/app.bsky.feed.post/2",
+                "author": {"handle": "v.test"},
+                "value": {
+                    "text": "old quote",
+                    "embed": {
+                        "$type": "app.bsky.embed.external",
+                        "external": {"uri": "https://example.com/raw", "title": "Raw Card"}
+                    }
+                }
+            }
+        }));
+        assert_eq!(
+            quote_link(&from_value),
+            Some(LinkCard {
+                uri: "https://example.com/raw".into(),
+                title: "Raw Card".into(),
+            })
+        );
+
+        // Nested recordWithMedia#view inside the quoted post.
+        let nested = Some(json!({
+            "$type": "app.bsky.embed.recordWithMedia#view",
+            "record": {
+                "record": {
+                    "uri": "at://d/app.bsky.feed.post/3",
+                    "author": {"handle": "n.test"},
+                    "value": {"text": "nested quote"},
+                    "embeds": [{
+                        "$type": "app.bsky.embed.recordWithMedia#view",
+                        "media": {
+                            "$type": "app.bsky.embed.external#view",
+                            "external": {"uri": "https://example.com/nested", "title": "Nested"}
+                        }
+                    }]
+                }
+            }
+        }));
+        assert_eq!(
+            quote_link(&nested),
+            Some(LinkCard {
+                uri: "https://example.com/nested".into(),
+                title: "Nested".into(),
+            })
+        );
+
+        // Blocked / authorless quote returns None.
+        let blocked = Some(json!({"record": {"uri": "x", "author": {"did": "did:x"}}}));
+        assert_eq!(quote_link(&blocked), None);
     }
 
     #[test]

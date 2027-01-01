@@ -179,6 +179,12 @@ pub struct TimelineArgs {
     /// Exclude replies
     #[arg(long)]
     pub no_replies: bool,
+    /// Only include posts that contain external links
+    #[arg(long)]
+    pub has_links: bool,
+    /// Print only deduplicated external URLs from matching posts
+    #[arg(long)]
+    pub links: bool,
 }
 
 #[derive(Args, Debug)]
@@ -995,6 +1001,8 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                 json: a.json,
                 no_reposts: a.no_reposts,
                 no_replies: a.no_replies,
+                has_links: a.has_links,
+                links_only: a.links,
             };
             commands::timeline_list(&app, &opts, now, out, terminal_width()).await?;
             Ok(())
@@ -1397,7 +1405,7 @@ mod tests {
         assert!(a.author.is_empty());
         assert!(a.since.is_none());
         assert!(a.n.is_none());
-        assert!(!a.json && !a.no_reposts && !a.no_replies);
+        assert!(!a.json && !a.no_reposts && !a.no_replies && !a.has_links && !a.links);
 
         let c = Cli::try_parse_from([
             "rsbsky",
@@ -1413,6 +1421,8 @@ mod tests {
             "--json",
             "--no-reposts",
             "--no-replies",
+            "--has-links",
+            "--links",
         ])
         .unwrap();
         let Some(Cmd::Timeline(a)) = c.command else {
@@ -1421,7 +1431,7 @@ mod tests {
         assert_eq!(a.author, ["@alice.test", "did:plc:bob"]);
         assert_eq!(a.since.as_deref(), Some("24h"));
         assert_eq!(a.n, Some(15));
-        assert!(a.json && a.no_reposts && a.no_replies);
+        assert!(a.json && a.no_reposts && a.no_replies && a.has_links && a.links);
 
         let c = Cli::try_parse_from(["rsbsky", "timeline", "--count", "0"]).unwrap();
         let Some(Cmd::Timeline(a)) = c.command else {

@@ -2,6 +2,7 @@
 //! `post`, `delete-post`, `like`, `unlike`, and the decision commands
 //! (`block`, `unblock`, `follow`, `unfollow`, `keep`). Port of Go `internal/cli`.
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -12,7 +13,7 @@ use crate::app::App;
 use crate::bsky::{self, Profile};
 use crate::cli::{CliError, LogArgs, format_post};
 use crate::store::{self, AuditEvent, Snapshot};
-use crate::termtext::{collapse_ws, human_age, sanitize, truncate_width};
+use crate::termtext::{collapse_ws, find_urls, human_age, sanitize, truncate_width};
 
 /// What the subcommands read from and write to.
 pub struct Ctx<'a> {
@@ -850,6 +851,42 @@ pub struct TimelineOpts {
     pub json: bool,
     pub no_reposts: bool,
     pub no_replies: bool,
+    pub has_links: bool,
+    pub links_only: bool,
+}
+
+fn is_bsky_app_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.eq_ignore_ascii_case("bsky.app") || host.eq_ignore_ascii_case("www.bsky.app")
+}
+
+/// Extracts deduplicated external `(url, title)` pairs from a post's link card, inline URLs,
+/// quoted post link card, and quoted post inline URLs (skipping `bsky.app` links).
+fn extract_post_links(p: &bsky::Post) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |url: &str, title: &str| {
+        if !url.is_empty() && !is_bsky_app_url(url) && seen.insert(url.to_string()) {
+            out.push((url.to_string(), title.to_string()));
+        }
+    };
+    if let Some(l) = &p.link {
+        push(&l.uri, &l.title);
+    }
+    for u in find_urls(&p.text) {
+        push(&u, "");
+    }
+    if let Some(l) = &p.quote_link {
+        push(&l.uri, &l.title);
+    }
+    for u in find_urls(&p.quote) {
+        push(&u, "");
+    }
+    out
 }
 
 fn item_activity_time(it: &bsky::FeedItem) -> Option<DateTime<Utc>> {
@@ -886,6 +923,8 @@ struct TimelineQuote<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     uri: &'a str,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<TimelineLink<'a>>,
 }
 
 #[derive(Serialize)]
@@ -893,6 +932,18 @@ struct TimelineLink<'a> {
     uri: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     title: &'a str,
+}
+
+#[derive(Serialize)]
+struct TimelineLinkHit<'a> {
+    url: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    title: &'a str,
+    #[serde(rename = "postUrl")]
+    post_url: String,
+    author: TimelineAuthor<'a>,
+    #[serde(rename = "createdAt")]
+    created_at: &'a str,
 }
 
 #[derive(Serialize)]
@@ -922,6 +973,8 @@ struct TimelineLine<'a> {
     quote: Option<TimelineQuote<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<TimelineLink<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    links: Vec<String>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     images: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -976,11 +1029,19 @@ fn emit_timeline_item(
             quote: (!it.post.quote.is_empty()).then_some(TimelineQuote {
                 uri: &it.post.quote_uri,
                 text: &it.post.quote,
+                link: it.post.quote_link.as_ref().map(|l| TimelineLink {
+                    uri: &l.uri,
+                    title: &l.title,
+                }),
             }),
             link: it.post.link.as_ref().map(|l| TimelineLink {
                 uri: &l.uri,
                 title: &l.title,
             }),
+            links: extract_post_links(&it.post)
+                .into_iter()
+                .map(|(url, _)| url)
+                .collect(),
             images: &it.post.images,
             attachments: &it.post.attach,
             stats: TimelineStats {
@@ -1012,19 +1073,60 @@ fn emit_timeline_item(
     }
 }
 
+fn emit_link_hits(
+    it: &bsky::FeedItem,
+    opts: &TimelineOpts,
+    seen_urls: &mut HashSet<String>,
+    emitted: &mut usize,
+    out: &mut dyn Write,
+) -> bool {
+    for (url, title) in extract_post_links(&it.post) {
+        if !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        if opts.max_items.is_some_and(|max| *emitted >= max) {
+            return false;
+        }
+        if opts.json {
+            let hit = TimelineLinkHit {
+                url: &url,
+                title: &title,
+                post_url: it.post_url(),
+                author: TimelineAuthor {
+                    did: &it.author.did,
+                    handle: &it.author.handle,
+                    display_name: &it.author.display_name,
+                },
+                created_at: &it.post.created_at,
+            };
+            if let Ok(s) = serde_json::to_string(&hit) {
+                let _ = writeln!(out, "{s}");
+            }
+        } else {
+            let _ = writeln!(out, "{}", sanitize(&url));
+        }
+        *emitted += 1;
+        if opts.max_items.is_some_and(|max| *emitted >= max) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn collect_timeline_source(
     client: &bsky::Client,
     source: FeedSource<'_>,
     opts: &TimelineOpts,
-    mut on_item: impl FnMut(bsky::FeedItem),
+    mut on_item: impl FnMut(bsky::FeedItem) -> bool,
 ) -> Result<(), bsky::Error> {
     if opts.max_items == Some(0) {
         return Ok(());
     }
+    let want_links = opts.has_links || opts.links_only;
     let mut cursor = String::new();
     let mut collected = 0usize;
     loop {
-        let limit = if !opts.no_reposts && !opts.no_replies && opts.since.is_none() {
+        let limit = if !opts.no_reposts && !opts.no_replies && !want_links && opts.since.is_none() {
             match opts.max_items {
                 Some(max) => (max - collected).clamp(1, 100),
                 None => 100,
@@ -1048,9 +1150,11 @@ async fn collect_timeline_source(
             {
                 continue;
             }
-            on_item(it);
+            if want_links && extract_post_links(&it.post).is_empty() {
+                continue;
+            }
             collected += 1;
-            if opts.max_items.is_some_and(|max| collected >= max) {
+            if !on_item(it) {
                 return Ok(());
             }
         }
@@ -1080,33 +1184,46 @@ pub async fn timeline_list(
     if opts.max_items == Some(0) {
         return Ok(());
     }
-    match opts.authors.as_slice() {
-        [] => {
-            collect_timeline_source(&app.client, FeedSource::Home, opts, |it| {
-                emit_timeline_item(&it, opts, now, out, term_width);
-            })
-            .await
+    let mut emitted = 0usize;
+    let mut seen_urls = HashSet::new();
+    let mut emit = |it: &bsky::FeedItem| -> bool {
+        if opts.links_only {
+            emit_link_hits(it, opts, &mut seen_urls, &mut emitted, out)
+        } else {
+            emit_timeline_item(it, opts, now, out, term_width);
+            emitted += 1;
+            opts.max_items.is_none_or(|max| emitted < max)
         }
+    };
+    match opts.authors.as_slice() {
+        [] => collect_timeline_source(&app.client, FeedSource::Home, opts, |it| emit(&it)).await,
         [author] => {
             collect_timeline_source(&app.client, FeedSource::Author(author), opts, |it| {
-                emit_timeline_item(&it, opts, now, out, term_width);
+                emit(&it)
             })
             .await
         }
         authors => {
             let mut all = Vec::new();
             for author in authors {
+                let mut per_author = 0usize;
                 collect_timeline_source(&app.client, FeedSource::Author(author), opts, |it| {
                     all.push(it);
+                    per_author += 1;
+                    opts.links_only || opts.max_items.is_none_or(|max| per_author < max)
                 })
                 .await?;
             }
             all.sort_by_key(|a| std::cmp::Reverse(item_activity_time(a)));
-            if let Some(max) = opts.max_items {
+            if !opts.links_only
+                && let Some(max) = opts.max_items
+            {
                 all.truncate(max);
             }
             for it in &all {
-                emit_timeline_item(it, opts, now, out, term_width);
+                if !emit(it) {
+                    break;
+                }
             }
             Ok(())
         }
@@ -1280,5 +1397,31 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn extract_post_links_dedups_keeps_titles_and_skips_bsky_app() {
+        let p = bsky::Post {
+            text: "read https://example.com/a and https://bsky.app/profile/x/post/1 and https://example.com/card".into(),
+            link: Some(bsky::LinkCard {
+                uri: "https://example.com/card".into(),
+                title: "Card Title".into(),
+            }),
+            quote: "@q.test: also https://example.com/a and https://www.bsky.app/foo and https://example.com/q".into(),
+            quote_link: Some(bsky::LinkCard {
+                uri: "https://example.com/qcard".into(),
+                title: "Quoted Card".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_post_links(&p),
+            vec![
+                ("https://example.com/card".into(), "Card Title".into()),
+                ("https://example.com/a".into(), "".into()),
+                ("https://example.com/qcard".into(), "Quoted Card".into()),
+                ("https://example.com/q".into(), "".into()),
+            ]
+        );
     }
 }
