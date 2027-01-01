@@ -98,7 +98,7 @@ while an action is running waits for it, saves and audits, then exits; a failed 
 error. Undo restores the previous decision *and* its remote relationship; restoring a lifted block/follow creates a
 new record, and the earlier history entry is updated so a later undo deletes the replacement.
 
-**Verification:** `scripts/compat.py` (172+ cases against Go), unit tests for every key path including failure
+**Verification:** `scripts/compat.py` (180+ cases against Go), unit tests for every key path including failure
 injection, wiremock tests of the remote half (`tests/actions.rs`), tmux checks (decisions, confirmation, failure,
 read-only state directory with `r` recovery, quit during a slow action), and `scripts/roundtrip.py --go-bin G --bin R`
 (sequential Go->Rust->Go writes over shared files; needs the Go binary, so it is not part of `cargo test`).
@@ -115,9 +115,9 @@ durations plus the `Nd` day form (no fractional hours).
 - **Request IDs, 5-minute TTL cache & wrap cache:** per-DID `profile_req_ids`/`posts_req_ids` drop stale responses; `profile_at`/`posts_at` refresh loaded entries after 5 minutes without clearing what is on screen; `post_clips` caches wrapped post lines per rendered field and width and clears on width change.
 - **Selected-row contrast:** `dark`, `light`, and `auto` use paired ANSI-256 `sel_fg`/`sel_bg` colors; `dracula` and `catppuccin` apply heading foreground on handles and `· written` tags for readability.
 - **Intentional differences/improvements vs Go `c2f2881`:** `render_post_cached` refreshes relative post age headers on cache hits so ages never freeze in long sessions; `apply_act` invalidates in-flight profile TTL refreshes so pre-action viewer state cannot overwrite a completed action; follows-browser `R` retries failed background TTL refreshes immediately instead of waiting 5 minutes.
-- **Verification:** `scripts/compat.py diff` (`176 passed, 0 failed, 1 deferred`), `scripts/roundtrip.py` (including `state.json.lock` mode `0600`), and `scripts/tui_check.py` (multi-tab Reposts + refresh merge, `review` `b`/`f`/`k`/`s`/`u`/`U`, read-only `r` recovery, and Go `log` read-back of `tui:reposts` and `tui:review`).
+- **Verification:** `scripts/compat.py` (`182 passed, 0 failed, 1 deferred`, including the Phase 6 CLI cases merged in #29; live `diff` vs `bskyban` `c2f2881` passed `176/176` prior to #29), `scripts/roundtrip.py` (including `state.json.lock` mode `0600`), and `scripts/tui_check.py` (multi-tab Reposts + refresh merge, `review` `b`/`f`/`k`/`s`/`u`/`U`, read-only `r` recovery, and Go `log` read-back of `tui:reposts` and `tui:review`).
 
 ## Temporary stubs (exit 1, `error: <cmd>: not yet implemented in rsbsky (planned: phase N)`)
 Credentials, state loading and login run first, as in Go, so these fail after a successful login.
-`posts` incl. `--list/--json` (6), `post|delete-post|like|unlike` (6). Reply / share / like / compose / delete keys (6)
-are not bound yet. Deferred matrix case: `themes_preview_tty`.
+Interactive `posts` TUI (6; `posts --list/--json` and headless `post|delete-post|like|unlike` are implemented).
+Reply / share / like / compose / delete TUI keys (6) are not bound yet. Deferred matrix case: `themes_preview_tty`.

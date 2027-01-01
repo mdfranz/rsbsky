@@ -10,7 +10,7 @@ rsbsky is one binary plus a library crate. `src/main.rs` is four lines; everythi
 graph TD
     subgraph "Front ends"
         TUI[src/tui: feed & review views\nstate machine + renderer + runtime]
-        CMD[src/commands.rs: list, show, block,\nfollow, keep, baseline, log]
+        CMD[src/commands.rs: list, show, block, follow,\nkeep, baseline, log, posts --list/--json,\npost, delete-post, like, unlike]
         FEED[src/cli.rs: feed --list]
     end
 
@@ -45,7 +45,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 | Module | Responsibility |
 |--------|----------------|
 | `cli` | clap definitions, environment resolution, dispatch order, exit codes, `feed --list` and `format_post` |
-| `commands` | The headless subcommands: `log`, `list`, `baseline`, `show`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
+| `commands` | The headless subcommands: `log`, `list`, `baseline`, `show`, `posts --list/--json`, `post / delete-post / like / unlike`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
 | `app` | `App` (client + state + audit): `is_new`, `feed_candidates`, `followers`, and `create_for` / `delete_for` / `viewer_uri` mapping a decision to a block or follow record |
 | `bsky` | `Client` (XRPC), and the data model: `Profile`, `Post`, `FeedItem`, `Repost` in `profile.rs`, `post.rs`, `feed.rs`; record writes in `records.rs` |
 | `store` | `State` (`state.json`, file-locked atomic writes via `<state_path>.lock`, reload-before-mutate, `put_missing`, rollback) and `Audit` (`audit.jsonl` writer and reader), plus the default file locations |
@@ -61,7 +61,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 1. `log` and `themes` run immediately and **need no login**.
 2. For `feed`, `posts` and `review` the theme is validated *before* credentials are read, so an unknown `--theme` or `BSKYBAN_THEME` exits 2 without a password or the network. Printed lists (`feed --list`, `posts --list/--json`) deliberately ignore `BSKYBAN_THEME`.
 3. `BSKY_HANDLE` / `BSKY_APP_PASSWORD` are read, the state and audit paths resolved, `state.json` loaded, and `Client::login` creates a session.
-4. The command runs: `feed --list` prints, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, and the rest go through `commands::Ctx`. Commands that are not ported yet fail with `not yet implemented ... (planned: phase N)`.
+4. The command runs: `feed --list` and `posts --list/--json` print, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, and the rest (`log`, `list`, `baseline`, `show`, `block/unblock/follow/unfollow/keep`, `post/delete-post/like/unlike`) go through `commands::Ctx`. Commands that are not ported yet (the interactive `posts` TUI) fail with `not yet implemented ... (planned: phase N)`.
 
 Exit codes: `0` ok, `1` failure, `2` usage. clap handles flag and subcommand errors; `CliError::{Usage, Failure, Plain}` carries the rest. Option validation that Go did after login (a missing identifier) happens before it here, which is a documented difference.
 
@@ -69,8 +69,8 @@ Exit codes: `0` ok, `1` failure, `2` usage. clap handles flag and subcommand err
 
 A hand-written client with no SDK. `Client::send` builds `<pds>/xrpc/<nsid>?<sorted query>`, attaches `Authorization: Bearer <accessJwt>`, and turns any non-200 response into `nsid: message (error)` (or `nsid: HTTP 503` when there is no error body), sanitizing both strings. There is a 30 second timeout. `login` uses `com.atproto.server.createSession` and keeps only the token, DID and handle; there is no refresh.
 
-- **Reads:** `getTimeline`, `getProfile`, `getProfiles` (batches of 25), `getFollowers`, `getFollows`, `getAuthorFeed` (`posts_with_replies`).
-- **Writes:** `createRecord` / `deleteRecord` in your repo: `block`, `follow` create `app.bsky.graph.block|follow` records and return the URI; `unblock`, `unfollow` delete by the URI's last segment.
+- **Reads:** `getTimeline`, `getProfile`, `getProfiles` (batches of 25), `getFollowers`, `getFollows`, `getAuthorFeed` (`posts_with_replies`), `getPost`, `getOwnPosts`.
+- **Writes:** `createRecord` / `deleteRecord` in your repo: `block`, `follow`, `post`, `repost`, `like` create `app.bsky.graph.block|follow` or `app.bsky.feed.post|repost|like` records and return the URI; `unblock`, `unfollow`, `delete-post`, `unlike` delete by the URI's last segment.
 - **Parsing:** every response struct is `#[serde(default)]` with an `nz` helper so `null` equals missing. `FeedEntry::item` builds a `FeedItem`; `describe_embed`, `embed_link` and `view_context` extract images, video, link cards and quoted posts; `expand_links` replaces truncated link text with the real URL using the facet byte offsets.
 - **Sanitizing:** `Profile` strings and API error messages pass through `termtext::sanitize`; post text is kept raw (as in Go) and sanitized at display and in `feed --list` lines.
 
@@ -206,7 +206,7 @@ The code is instrumented with `tracing` spans: a `command` span around each run 
 
 - **Unit tests** in each module: the `FeedApp` state machine (navigation, load-more, refresh ordering, deduplication, gaps, stale results, audit de-duplication, detail view, picker, every decision key path with failure injection), layout snapshots in `render.rs` (list, two-panel, stacked, scrolled, picker, follows browser, footers), `links.rs` bytes, `state`/`audit` files (modes, round trips, rollback), `termtext` against Go's output.
 - **wiremock tests** (`tests/client.rs`, `tests/actions.rs`): the exact requests the client and `run_act` send, in order, and what happens when a step fails.
-- **The compatibility matrix** (`tests/compat.rs` -> `scripts/compat.py check`): about 170 cases run the binary against a scripted fake PDS and compare stdout, stderr, exit status, the request trace with bodies, the files left behind and their modes with golden outputs captured from the Go binary.
+- **The compatibility matrix** (`tests/compat.rs` -> `scripts/compat.py check`): about 180 cases run the binary against a scripted fake PDS and compare stdout, stderr, exit status, the request trace with bodies, the files left behind and their modes with golden outputs captured from the Go binary.
 - **Telemetry** (`tests/telemetry.rs` -> `scripts/telemetry_check.py`): a fake OTLP collector verifies inertness without a token, authenticated export with one, no identities in any exported byte, unchanged behaviour, and no hang or screen output when the collector is down. `make telemetry-check` also covers the `--no-default-features` build.
 - **Terminal bytes** (`tests/tui_pty.rs`): OSC 8 output, no startup queries, clean shutdown sequence, on a raw pty.
 
