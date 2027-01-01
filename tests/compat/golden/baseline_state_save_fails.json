@@ -1,14 +1,14 @@
 {
  "files": {
-  "state.json.tmp/x": "y"
+  "state.json.lock/x": "y"
  },
  "modes": {
   "home/": "0o755",
-  "state.json.tmp/": "0o755",
-  "state.json.tmp/x": "0o644"
+  "state.json.lock/": "0o755",
+  "state.json.lock/x": "0o644"
  },
  "status": 1,
- "stderr": "error: open {TMP}/state.json.tmp: is a directory\n",
+ "stderr": "error: open state lock: open {TMP}/state.json.lock: is a directory\n",
  "stdout": "",
  "trace": [
   {

@@ -218,26 +218,24 @@ impl Ctx<'_> {
     /// afterwards show up by default.
     pub async fn cmd_baseline(&mut self) -> Result<(), CliError> {
         let list = self.app.followers(0, false, false).await?;
-        for f in &list {
-            self.app
-                .state
-                .entries
-                .insert(f.did.clone(), store::Entry::now(&f.handle, store::SKIPPED));
-        }
-        self.app
+        let batch = list
+            .iter()
+            .map(|f| (f.did.clone(), store::Entry::now(&f.handle, store::SKIPPED)))
+            .collect();
+        let count = self
+            .app
             .state
-            .save()
+            .put_missing(batch)
             .map_err(|e| CliError::Failure(e.to_string()))?;
         self.record(AuditEvent {
             action: "baseline".into(),
             ok: true,
-            detail: format!("{} followers marked as old", list.len()),
+            detail: format!("{count} followers marked as old"),
             ..Default::default()
         });
         let _ = writeln!(
             self.out,
-            "baselined {} existing followers; only new ones will show by default (--backlog to revisit)",
-            list.len()
+            "baselined {count} existing followers; only new ones will show by default (--backlog to revisit)"
         );
         Ok(())
     }

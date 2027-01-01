@@ -1,12 +1,17 @@
 //! `state.json`: `{"entries":{"<did>":{"handle":..,"decision":..,"at":..}}}`.
-//! Reading has Go's leniency (null entries, missing fields); writing is atomic (tmp + rename),
-//! creates the directory 0700 and the file 0600, and in-memory changes roll back when the
-//! save fails.
+//! Reading has Go's leniency (null entries, missing fields); mutations serialize across
+//! processes with an exclusive lock on `<state_path>.lock`, reload on-disk state under
+//! the lock, write atomically via a unique temp file + rename (directory 0700, files 0600),
+//! and leave in-memory state unchanged when a mutation fails.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -164,14 +169,25 @@ impl State {
         Ok(s)
     }
 
-    /// Writes the file atomically. Creates the directory 0700 and the file 0600.
-    pub fn save(&self) -> std::io::Result<()> {
+    fn lock_path(&self) -> PathBuf {
+        let mut p: OsString = self.path.clone().into_os_string();
+        p.push(".lock");
+        PathBuf::from(p)
+    }
+
+    fn ensure_dir(&self) -> std::io::Result<()> {
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)?;
         }
+        Ok(())
+    }
+
+    /// Writes `self.entries` to a unique temp file in the same directory and renames it
+    /// into place. Temp files are removed on write or rename failure.
+    fn write(&self) -> std::io::Result<()> {
         #[derive(Serialize)]
         struct File<'a> {
             entries: &'a BTreeMap<String, Entry>,
@@ -180,18 +196,75 @@ impl State {
             entries: &self.entries,
         })
         .map_err(std::io::Error::other)?;
-        let mut tmp = self.path.clone().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let mut f = std::fs::OpenOptions::new()
+        let dir = self
+            .path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json");
+        let pid = std::process::id();
+        let (tmp, mut f) = loop {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(".{base}-{pid}-{seq}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let write_res = f
+            .write_all(super::audit::go_json(json).as_bytes())
+            .and_then(|()| f.flush());
+        drop(f);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Serializes a state mutation against other threads and processes using an exclusive
+    /// lock on `<state_path>.lock`, reloading on-disk state before applying `change`.
+    /// Leaves `self.entries` unchanged if locking, loading, or writing fails.
+    fn update(
+        &mut self,
+        change: impl FnOnce(&mut BTreeMap<String, Entry>) -> bool,
+    ) -> std::io::Result<()> {
+        self.ensure_dir()?;
+        // Keep the lock file in place so every writer locks the same inode, even when
+        // state.json is replaced by rename.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(super::audit::go_json(json).as_bytes())?;
-        drop(f);
-        std::fs::rename(&tmp, &self.path)
+            .open(self.lock_path())
+            .map_err(|e| std::io::Error::new(e.kind(), format!("open state lock: {e}")))?;
+        lock.lock()
+            .map_err(|e| std::io::Error::new(e.kind(), format!("lock state: {e}")))?;
+        let mut current = State::load(&self.path).map_err(|e| match e {
+            StateError::Io(io) => io,
+            other => std::io::Error::other(other.to_string()),
+        })?;
+        if change(&mut current.entries) {
+            current.write()?;
+        }
+        self.entries = current.entries;
+        Ok(())
     }
 
     /// Records `decision` for `did` as of now.
@@ -199,29 +272,34 @@ impl State {
         self.put(did, Entry::now(handle, decision))
     }
 
-    /// Stores `e` as-is (used to restore a previous decision). Rolls back if saving fails.
+    /// Stores `e` as-is (used to restore a previous decision). Leaves `self.entries`
+    /// unchanged if saving fails.
     pub fn put(&mut self, did: &str, e: Entry) -> std::io::Result<()> {
-        let prev = self.entries.insert(did.to_string(), e);
-        if let Err(err) = self.save() {
-            match prev {
-                Some(p) => self.entries.insert(did.to_string(), p),
-                None => self.entries.remove(did),
-            };
-            return Err(err);
-        }
-        Ok(())
+        self.update(|entries| {
+            entries.insert(did.to_string(), e);
+            true
+        })
     }
 
-    /// Forgets the decision for `did`. Rolls back if saving fails.
+    /// Forgets the decision for `did`. Leaves `self.entries` unchanged if saving fails.
     pub fn delete(&mut self, did: &str) -> std::io::Result<()> {
-        let prev = self.entries.remove(did);
-        if let Err(err) = self.save() {
-            if let Some(p) = prev {
-                self.entries.insert(did.to_string(), p);
+        self.update(|entries| entries.remove(did).is_some())
+    }
+
+    /// Adds decisions only for accounts without a saved decision; returns how many were
+    /// inserted.
+    pub fn put_missing(&mut self, batch: BTreeMap<String, Entry>) -> std::io::Result<usize> {
+        let mut count = 0;
+        self.update(|entries| {
+            for (did, e) in batch {
+                if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(did) {
+                    slot.insert(e);
+                    count += 1;
+                }
             }
-            return Err(err);
-        }
-        Ok(())
+            count > 0
+        })?;
+        Ok(count)
     }
 
     pub fn decision(&self, did: &str) -> &str {
@@ -316,9 +394,15 @@ mod tests {
             "2-space indent, sorted keys: {text}"
         );
         assert!(text.contains("\\u003c\\u0026\\u003e"), "Go-style escaping");
-        assert!(
-            !path.with_extension("json.tmp").exists(),
-            "temp file is renamed away"
+        let mut names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["state.json", "state.json.lock"],
+            "no leftover temp files"
         );
     }
 
@@ -331,6 +415,7 @@ mod tests {
         s.set("did:a", "a", "kept").unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&s.lock_path()), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
     }
 
@@ -340,8 +425,10 @@ mod tests {
         let path = dir.path().join("state.json");
         let mut s = State::new(&path);
         s.set("did:a", "a", "kept").unwrap();
-        // make the save fail: the temp file path is now a directory
-        std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+        // make the save fail: the lock file path is now a directory
+        let lock = dir.path().join("state.json.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
         assert!(s.set("did:b", "b", "blocked").is_err());
         assert!(!s.entries.contains_key("did:b"), "new entry rolled back");
         let before = s.entries["did:a"].clone();
@@ -350,9 +437,157 @@ mod tests {
         assert!(s.delete("did:a").is_err());
         assert_eq!(s.entries["did:a"], before, "deleted entry restored");
         assert!(s.delete("did:missing").is_err() && !s.entries.contains_key("did:missing"));
-        std::fs::remove_dir(dir.path().join("state.json.tmp")).unwrap();
+        std::fs::remove_dir(&lock).unwrap();
         s.delete("did:a").unwrap();
         assert!(State::load(&path).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn interleaved_mutations_merge_without_losing_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut a = State::new(&path);
+        let mut b = State::new(&path);
+        a.set("did:a", "a", "kept").unwrap();
+        b.set("did:b", "b", "blocked").unwrap();
+        a.put(
+            "did:b",
+            Entry {
+                decision: "followed".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        b.delete("did:a").unwrap();
+        a.set("did:c", "c", "kept").unwrap();
+        let mut batch = BTreeMap::new();
+        batch.insert(
+            "did:b".into(),
+            Entry {
+                decision: "skipped".into(),
+                ..Default::default()
+            },
+        );
+        batch.insert(
+            "did:d".into(),
+            Entry {
+                decision: "skipped".into(),
+                ..Default::default()
+            },
+        );
+        let count = b.put_missing(batch).unwrap();
+        let got = State::load(&path).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(got.entries.len(), 3);
+        assert_eq!(got.decision("did:b"), "followed");
+        assert_eq!(got.decision("did:c"), "kept");
+        assert_eq!(got.decision("did:d"), "skipped");
+    }
+
+    #[test]
+    fn concurrent_threads_serialize_state_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let mut s = State::load(&p).unwrap();
+                    let did = format!("did:t{i}");
+                    for _ in 0..20 {
+                        s.set(&did, &did, "kept").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let got = State::load(&path).unwrap();
+        assert_eq!(got.entries.len(), 8);
+        for i in 0..8 {
+            assert_eq!(got.decision(&format!("did:t{i}")), "kept");
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["state.json", "state.json.lock"]);
+    }
+
+    #[test]
+    fn concurrent_processes_serialize_state_saves() {
+        const WORKER_ENV: &str = "RSBSKY_STATE_TEST_WORKER";
+        const PATH_ENV: &str = "RSBSKY_STATE_TEST_PATH";
+        if let Ok(did) = std::env::var(WORKER_ENV) {
+            let mut s = State::load(std::env::var(PATH_ENV).unwrap()).unwrap();
+            for _ in 0..20 {
+                s.set(&did, &did, "kept").unwrap();
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let exe = std::env::current_exe().unwrap();
+        let dids = ["did:a", "did:b"];
+        let handles: Vec<_> = dids
+            .into_iter()
+            .map(|did| {
+                let exe = exe.clone();
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let out = std::process::Command::new(exe)
+                        .args([
+                            "--exact",
+                            "store::state::tests::concurrent_processes_serialize_state_saves",
+                        ])
+                        .env(WORKER_ENV, did)
+                        .env(PATH_ENV, path)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{did} failed:\n{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let got = State::load(&path).unwrap();
+        for did in dids {
+            assert_eq!(got.decision(did), "kept", "missing decision for {did}");
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["state.json", "state.json.lock"]);
+    }
+
+    #[test]
+    fn corrupt_state_blocks_mutations_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = State::new(&path);
+        s.set("did:a", "a", "kept").unwrap();
+        let before = s.entries.clone();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(s.set("did:b", "b", "blocked").is_err());
+        assert!(s.put("did:b", Entry::default()).is_err());
+        assert!(s.delete("did:a").is_err());
+        assert!(
+            s.put_missing(BTreeMap::from([("did:b".into(), Entry::default())]))
+                .is_err()
+        );
+        assert_eq!(s.entries, before);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
     }
 
     #[test]

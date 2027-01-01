@@ -1,12 +1,12 @@
 {
  "files": {
-  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"unblock\", \"did\": \"did:newbie\", \"handle\": \"newbie.test\", \"source\": \"cli\", \"ok\": true, \"snapshot\": {\"createdAt\": \"2025-10-01T02:05:24.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of newbie\"}}\n",
-  "state.json": "{\"entries\": {}}"
+  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"unblock\", \"did\": \"did:newbie\", \"handle\": \"newbie.test\", \"source\": \"cli\", \"ok\": true, \"snapshot\": {\"createdAt\": \"2025-11-27T02:29:35.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of newbie\"}}\n",
+  "state.json.lock": ""
  },
  "modes": {
   "audit.jsonl": "0o600",
   "home/": "0o755",
-  "state.json": "0o600"
+  "state.json.lock": "0o600"
  },
  "status": 0,
  "stderr": "",

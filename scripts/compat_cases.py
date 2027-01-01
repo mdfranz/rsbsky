@@ -285,7 +285,7 @@ case("block_partial_failure", ["block", "newbie", "ghost", "friend"], routes=[P_
 case("block_several", ["block", "newbie", "friend"], routes=[P_NEW, P_FRIEND, create(BLOCK)])
 case("block_ids_from_stdin", ["block", "-"], routes=[P_NEW, P_FRIEND, create(BLOCK)], stdin="newbie  extra words\n\n  @friend\n")
 case("block_stdin_empty_is_usage", ["block", "-"], routes=[], stdin="\n   \n", cmp="status")
-case("block_state_save_fails", ["block", "newbie"], routes=[P_NEW, create(BLOCK)], files={"state.json.tmp/x": "y"}, cmp="no_stderr")
+case("block_state_save_fails", ["block", "newbie"], routes=[P_NEW, create(BLOCK)], files={"state.json.lock/x": "y"}, cmp="no_stderr")
 case("block_audit_unwritable", ["block", "newbie"], routes=[P_NEW, create(BLOCK)], env={"BSKYBAN_AUDIT": "{TMP}/state.json.tmp/audit.jsonl"}, files={"state.json.tmp": "a file, not a dir"}, cmp="no_stderr")
 case("block_sanitizes_ids_in_errors", ["block", "evil\x1b[31m"], routes=[])
 
@@ -334,7 +334,7 @@ PROFILES = {"path": "/xrpc/app.bsky.actor.getProfiles", "body": {"profiles": [
 case("baseline_marks_new_followers", ["baseline"], routes=[FOLLOWERS_P1, FOLLOWERS_P2], files={"state.json": FSTATE})
 case("baseline_without_state_file", ["baseline"], routes=[FOLLOWERS_P1, FOLLOWERS_P2])
 case("baseline_followers_error", ["baseline"], routes=[{"path": "/xrpc/app.bsky.graph.getFollowers", "status": 500, "body": "x"}])
-case("baseline_state_save_fails", ["baseline"], routes=[FOLLOWERS_P1, FOLLOWERS_P2], files={"state.json.tmp/x": "y"}, cmp="no_stderr")
+case("baseline_state_save_fails", ["baseline"], routes=[FOLLOWERS_P1, FOLLOWERS_P2], files={"state.json.lock/x": "y"}, cmp="no_stderr")
 for n, a in [("default", []), ("all", ["--all"]), ("backlog", ["--backlog"]), ("since_2", ["--since", "2"]), ("json", ["--json"]), ("all_json", ["--all", "--json"])]:
     case("cmd_list_" + n, ["list"] + a, routes=[FOLLOWERS_P1, FOLLOWERS_P2, PROFILES], files={"state.json": FSTATE}, jsonl=bool("json" in n))
 case("cmd_list_profiles_error", ["list"], routes=[FOLLOWERS_P1, FOLLOWERS_P2, {"path": "/xrpc/app.bsky.actor.getProfiles", "status": 502, "body": {"error": "Upstream", "message": "down"}}])

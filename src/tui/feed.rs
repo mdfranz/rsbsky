@@ -2432,11 +2432,12 @@ mod tests {
         State::load(a.state.path()).unwrap()
     }
 
-    /// Breaks saving: the atomic temp file path becomes a directory.
+    /// Breaks saving: the lock file path becomes a directory.
     fn break_saves(a: &FeedApp) -> std::path::PathBuf {
-        let tmp = format!("{}.tmp", a.state.path().display());
-        std::fs::create_dir_all(&tmp).unwrap();
-        tmp.into()
+        let lock = std::path::PathBuf::from(format!("{}.lock", a.state.path().display()));
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir_all(&lock).unwrap();
+        lock
     }
 
     #[test]
@@ -2932,10 +2933,7 @@ mod tests {
     #[test]
     fn a_pending_unfollow_or_undo_retries_its_own_kind_of_save() {
         let mut a = authored(2);
-        a.state
-            .entries
-            .insert("did:a0".into(), Entry::now("user0.test", "followed"));
-        a.state.save().unwrap();
+        a.state.set("did:a0", "user0.test", "followed").unwrap();
         let now = Now::current();
         a.on_key(key(KeyCode::Char('u')), now);
         let req = act_req(&a.on_key(key(KeyCode::Char('u')), now));
