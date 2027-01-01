@@ -479,7 +479,7 @@ impl FeedApp {
         match (tab, self.mode) {
             (TabId::Following, _) => "tui:following",
             (TabId::Candidates, Mode::Review) => "tui:review",
-            (TabId::Candidates, Mode::Feed) => "tui:reposts",
+            (TabId::Candidates, Mode::Feed | Mode::Posts) => "tui:reposts",
         }
     }
 

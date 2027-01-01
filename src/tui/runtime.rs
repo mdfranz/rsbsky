@@ -23,6 +23,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tracing::Instrument;
 
 use super::actions::run_act;
+use super::compose::{run_delete_post, run_like, run_post, run_repost};
 use super::feed::RECENT_POSTS;
 use super::feed::{ANIM_TICK, CHECK_PAGES, CheckOutcome, Effect, FeedApp, Msg, Now, PAGE_SIZE};
 use super::links::{LinkMode, LinkPass};
@@ -47,6 +48,7 @@ pub enum CandidateLoader {
         backlog: bool,
         entries: BTreeMap<String, Entry>,
     },
+    Posts,
 }
 
 /// Puts the terminal in raw mode on the alternate screen and restores it on drop, whether
@@ -89,18 +91,24 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Reads up to [`CHECK_PAGES`] pages of the timeline and returns the posts that are not in
-/// `known`, stopping at the first page that overlaps it or when the cursor ends. Reports a
-/// gap when the limit is reached without any overlap.
-pub async fn run_check(client: &Client, known: &HashSet<String>) -> Result<CheckOutcome, String> {
+/// Reads up to [`CHECK_PAGES`] pages of the timeline (or your own posts when `own_posts`
+/// is true) and returns the posts that are not in `known`, stopping at the first page that
+/// overlaps it or when the cursor ends. Reports a gap when the limit is reached without any overlap.
+pub async fn run_check_with(
+    client: &Client,
+    known: &HashSet<String>,
+    own_posts: bool,
+) -> Result<CheckOutcome, String> {
     let mut fresh = Vec::new();
     let mut got = HashSet::new();
     let mut cursor = String::new();
     for _ in 0..CHECK_PAGES {
-        let (items, next) = client
-            .get_timeline(&cursor, PAGE_SIZE)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (items, next) = if own_posts {
+            client.get_own_posts(&cursor, PAGE_SIZE).await
+        } else {
+            client.get_timeline(&cursor, PAGE_SIZE).await
+        }
+        .map_err(|e| e.to_string())?;
         let mut overlap = false;
         for it in items {
             let key = it.key();
@@ -122,6 +130,11 @@ pub async fn run_check(client: &Client, known: &HashSet<String>) -> Result<Check
         items: fresh,
         gap: true,
     })
+}
+
+/// Reads up to [`CHECK_PAGES`] pages of the home timeline for refresh checks.
+pub async fn run_check(client: &Client, known: &HashSet<String>) -> Result<CheckOutcome, String> {
+    run_check_with(client, known, false).await
 }
 
 async fn tick_or_pending(i: &mut Option<Interval>) {
@@ -296,6 +309,80 @@ pub async fn run(
                         .instrument(span),
                     );
                 }
+                Effect::Post { text, reply, quote } => {
+                    let (c, tx) = (client.clone(), tx.clone());
+                    let span = tracing::info_span!(
+                        "post action",
+                        logfire.msg = "post action",
+                        outcome = tracing::field::Empty,
+                    );
+                    tasks.spawn(
+                        async move {
+                            let msg = run_post(&c, text, reply, quote).await;
+                            tracing::Span::current()
+                                .record("outcome", if msg.err.is_none() { "ok" } else { "error" });
+                            let _ = tx.send(Msg::Posted(Box::new(msg)));
+                        }
+                        .instrument(span),
+                    );
+                }
+                Effect::Repost { quote } => {
+                    let (c, tx) = (client.clone(), tx.clone());
+                    let span = tracing::info_span!(
+                        "repost action",
+                        logfire.msg = "repost action",
+                        outcome = tracing::field::Empty,
+                    );
+                    tasks.spawn(
+                        async move {
+                            let msg = run_repost(&c, quote).await;
+                            tracing::Span::current()
+                                .record("outcome", if msg.err.is_none() { "ok" } else { "error" });
+                            let _ = tx.send(Msg::Posted(Box::new(msg)));
+                        }
+                        .instrument(span),
+                    );
+                }
+                Effect::Like(item) => {
+                    let (c, tx) = (client.clone(), tx.clone());
+                    let kind = if item.like.is_empty() {
+                        "like"
+                    } else {
+                        "unlike"
+                    };
+                    let span = tracing::info_span!(
+                        "like action",
+                        logfire.msg = %format_args!("{kind} action"),
+                        kind,
+                        outcome = tracing::field::Empty,
+                    );
+                    tasks.spawn(
+                        async move {
+                            let msg = run_like(&c, *item).await;
+                            tracing::Span::current()
+                                .record("outcome", if msg.err.is_none() { "ok" } else { "error" });
+                            let _ = tx.send(Msg::Liked(Box::new(msg)));
+                        }
+                        .instrument(span),
+                    );
+                }
+                Effect::DeletePost(item) => {
+                    let (c, tx) = (client.clone(), tx.clone());
+                    let span = tracing::info_span!(
+                        "delete post action",
+                        logfire.msg = "delete post action",
+                        outcome = tracing::field::Empty,
+                    );
+                    tasks.spawn(
+                        async move {
+                            let msg = run_delete_post(&c, *item).await;
+                            tracing::Span::current()
+                                .record("outcome", if msg.err.is_none() { "ok" } else { "error" });
+                            let _ = tx.send(Msg::Deleted(Box::new(msg)));
+                        }
+                        .instrument(span),
+                    );
+                }
                 Effect::LoadCandidates => {
                     let (c, tx, loader, fp) = (
                         client.clone(),
@@ -306,6 +393,7 @@ pub async fn run(
                     let kind = match loader.as_ref() {
                         CandidateLoader::Feed { .. } => "feed",
                         CandidateLoader::Review { .. } => "review",
+                        CandidateLoader::Posts => "posts",
                     };
                     let span = tracing::info_span!(
                         "load candidates",
@@ -346,6 +434,7 @@ pub async fn run(
                                         (list, None)
                                     })
                                     .map_err(|e| e.to_string()),
+                                CandidateLoader::Posts => Ok((Vec::new(), None)),
                             };
                             let _ = tx.send(Msg::CandidatesLoaded { result });
                         }
@@ -354,6 +443,7 @@ pub async fn run(
                 }
                 Effect::LoadPage { id, cursor } => {
                     let (c, tx) = (client.clone(), tx.clone());
+                    let own_posts = matches!(loader.as_ref(), CandidateLoader::Posts);
                     let use_shared = cursor.is_empty()
                         && !first_page_used
                         && matches!(loader.as_ref(), CandidateLoader::Feed { .. });
@@ -371,6 +461,10 @@ pub async fn run(
                         async move {
                             let result = if use_shared {
                                 load_first_page(&fp, &c).await
+                            } else if own_posts {
+                                c.get_own_posts(&cursor, PAGE_SIZE)
+                                    .await
+                                    .map_err(|e| e.to_string())
                             } else {
                                 c.get_timeline(&cursor, PAGE_SIZE)
                                     .await
@@ -386,6 +480,7 @@ pub async fn run(
                 }
                 Effect::Check { id, manual, known } => {
                     let (c, tx) = (client.clone(), tx.clone());
+                    let own_posts = matches!(loader.as_ref(), CandidateLoader::Posts);
                     let span = tracing::info_span!(
                         "refresh check",
                         logfire.msg = "refresh check",
@@ -396,7 +491,7 @@ pub async fn run(
                     );
                     tasks.spawn(
                         async move {
-                            let result = run_check(&c, &known).await;
+                            let result = run_check_with(&c, &known, own_posts).await;
                             let span = tracing::Span::current();
                             match &result {
                                 Ok(o) => {
@@ -514,5 +609,76 @@ mod tests {
         let (items2, next2) = load_first_page(&cell, &client).await.unwrap();
         assert_eq!(items2.len(), 1);
         assert_eq!(next2, "p2");
+    }
+
+    #[tokio::test]
+    async fn run_check_with_own_posts_skips_reposts_and_runners_hit_expected_endpoints() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+            .and(query_param("filter", "posts_with_replies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "feed": [
+                    {
+                        "post": {
+                            "uri": "at://did:me/app.bsky.feed.post/mine",
+                            "cid": "c1",
+                            "author": { "did": "did:me", "handle": "me.test" },
+                            "record": { "text": "mine", "createdAt": "2026-01-01T00:00:00Z" }
+                        }
+                    },
+                    {
+                        "post": {
+                            "uri": "at://did:other/app.bsky.feed.post/rp",
+                            "cid": "crp",
+                            "author": { "did": "did:other", "handle": "other.test" },
+                            "record": { "text": "repost", "createdAt": "2026-01-01T00:00:00Z" }
+                        },
+                        "reason": {
+                            "$type": "app.bsky.feed.defs#reasonRepost",
+                            "by": { "did": "did:me", "handle": "me.test" },
+                            "indexedAt": "2026-01-01T00:01:00Z"
+                        }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.repo.createRecord"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uri": "at://did:me/app.bsky.feed.post/created"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.repo.deleteRecord"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let mut c = Client::new(&server.uri());
+        c.did = "did:me".into();
+        let out = run_check_with(&c, &HashSet::new(), true).await.unwrap();
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.items[0].uri, "at://did:me/app.bsky.feed.post/mine");
+
+        let posted = run_post(&c, "hi".into(), None, None).await;
+        assert!(posted.err.is_none() && posted.uri == "at://did:me/app.bsky.feed.post/created");
+        let target = posted_item(&out.items[0]);
+        let reposted = run_repost(&c, target.ref_()).await;
+        assert!(reposted.err.is_none() && reposted.repost);
+        let liked = run_like(&c, target.clone()).await;
+        assert!(liked.err.is_none() && !liked.unlike && !liked.like.is_empty());
+        let mut already = target.clone();
+        already.like = "at://did:me/app.bsky.feed.like/l1".into();
+        let unliked = run_like(&c, already).await;
+        assert!(unliked.err.is_none() && unliked.unlike && unliked.like.is_empty());
+        let deleted = run_delete_post(&c, target).await;
+        assert!(deleted.err.is_none());
+    }
+
+    fn posted_item(it: &FeedItem) -> FeedItem {
+        it.clone()
     }
 }
