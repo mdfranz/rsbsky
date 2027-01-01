@@ -548,3 +548,62 @@ async fn like_and_unlike_handle_normal_dry_run_already_liked_and_not_liked() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("[dry-run] would unlike"));
     assert_eq!(evs[0]["dryRun"], true);
 }
+
+#[tokio::test]
+async fn posts_list_follows_cursor_past_repost_only_first_page() {
+    let server = MockServer::start().await;
+    mock_login(&server, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(wiremock::matchers::query_param("actor", "did:me"))
+        .and(wiremock::matchers::query_param("limit", "1"))
+        .and(wiremock::matchers::query_param(
+            "filter",
+            "posts_with_replies",
+        ))
+        .and(wiremock::matchers::query_param_is_missing("cursor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cursor": "p2",
+            "feed": [
+                {"post": {"uri": "at://did:other/app.bsky.feed.post/rp", "cid": "crp",
+                          "author": {"did": "did:other", "handle": "other.test"},
+                          "record": {"text": "reposted", "createdAt": "2026-01-02T00:00:00Z"}},
+                 "reason": {"$type": "app.bsky.feed.defs#reasonRepost",
+                            "by": {"did": "did:me", "handle": "me.test"},
+                            "indexedAt": "2026-01-02T01:00:00Z"}}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(wiremock::matchers::query_param("actor", "did:me"))
+        .and(wiremock::matchers::query_param("limit", "1"))
+        .and(wiremock::matchers::query_param("cursor", "p2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "feed": [
+                {"post": {"uri": "at://did:me/app.bsky.feed.post/rk_after_repost", "cid": "c1",
+                          "author": {"did": "did:me", "handle": "me.test"},
+                          "record": {"text": "after repost", "createdAt": "2026-01-01T00:00:00Z"}}}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (out, _) = run_cli_stdin(&server.uri(), &["posts", "--json", "-n", "1"], "", &[]).await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["rkey"], "rk_after_repost");
+    assert_eq!(rows[0]["text"], "after repost");
+}

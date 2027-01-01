@@ -764,9 +764,6 @@ pub async fn posts_list(
     while printed < n {
         let limit = (n - printed).clamp(1, 100) as usize;
         let (items, next) = app.client.get_own_posts(&cursor, limit).await?;
-        if items.is_empty() {
-            break;
-        }
         for it in &items {
             if printed >= n {
                 break;
@@ -791,7 +788,7 @@ pub async fn posts_list(
             }
             let _ = writeln!(out, "{line}");
         }
-        if next.is_empty() {
+        if next.is_empty() || next == cursor {
             break;
         }
         cursor = next;
