@@ -13,7 +13,7 @@ use crate::bsky::{
     Client, FeedItem, PostOptions, PostRef, ReplyRef, post_grapheme_count, post_url,
 };
 use crate::store::AuditEvent;
-use crate::termtext::{collapse_ws, sanitize, truncate_width};
+use crate::termtext::{collapse_ws, sanitize, strip_ansi, truncate_width};
 
 /// Single-line UTF-8 / extended-grapheme-safe text input for composing posts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,6 +41,31 @@ impl ComposeInput {
     pub fn insert_char(&mut self, c: char) {
         self.value.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+    }
+
+    /// Inserts pasted text at the cursor, flattening line breaks and tabs to spaces and
+    /// stripping ANSI escapes and other control characters.
+    pub fn insert_str(&mut self, s: &str) {
+        let stripped = strip_ansi(s);
+        let mut out = String::with_capacity(stripped.len());
+        let mut chars = stripped.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push(' ');
+                }
+                '\n' | '\t' => out.push(' '),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        if !out.is_empty() {
+            self.value.insert_str(self.cursor, &out);
+            self.cursor += out.len();
+        }
     }
 
     fn prev_boundary(&self) -> usize {
@@ -591,6 +616,7 @@ mod tests {
         );
         a.follow_loading = false;
         a.loading = false;
+        a.compose_enabled = true;
         a.width = 100;
         a.height = 30;
         a.items = vec![
@@ -995,5 +1021,89 @@ mod tests {
         let eff = p.start();
         assert!(matches!(eff.as_slice(), [Effect::LoadPage { .. }]));
         assert!(p.on_key(key(KeyCode::Tab), now).is_empty());
+    }
+
+    #[test]
+    fn compose_keys_are_disabled_by_default_until_renderer_lands() {
+        let now = Now::current();
+        for is_posts in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = State::new(dir.path().join("state.json"));
+            let mut a = if is_posts {
+                FeedApp::new_posts(
+                    Theme::named("dark", true, true),
+                    Duration::from_secs(30),
+                    false,
+                    "did:me",
+                    "me.test",
+                    state,
+                )
+            } else {
+                FeedApp::new_feed(
+                    Theme::named("dark", true, true),
+                    Duration::from_secs(30),
+                    false,
+                    false,
+                    "did:me",
+                    "me.test",
+                    state,
+                )
+            };
+            a.follow_loading = false;
+            a.loading = false;
+            a.width = 100;
+            a.height = 30;
+            a.items = vec![make_item("p1", "did:me", "me.test", "hello")];
+
+            for ch in ['n', 'r', 't', 'h', 'd', 'd'] {
+                let eff = a.on_key(key(KeyCode::Char(ch)), now);
+                assert!(!a.composing && !a.busy, "key {ch} should be disabled");
+                assert!(
+                    !eff.iter().any(|e| matches!(
+                        e,
+                        Effect::Post { .. }
+                            | Effect::Repost { .. }
+                            | Effect::Like(_)
+                            | Effect::DeletePost(_)
+                    )),
+                    "key {ch} emitted unexpected write effect: {eff:?}"
+                );
+            }
+            assert_eq!(a.on_key(key(KeyCode::Char('q')), now), vec![Effect::Quit]);
+        }
+    }
+
+    #[test]
+    fn compose_input_paste_flattens_newlines_strips_controls_and_preserves_cursor() {
+        let mut input = ComposeInput::default();
+        input.set_value("ad");
+        input.move_left(); // between 'a' and 'd'
+        input.insert_str("b\r\nc\nd\re\tf\x1b[31m!\x1b[0m\x07\x00🎉");
+        assert_eq!(input.value, "ab c d e f!🎉d");
+        assert_eq!(input.cursor, input.value.len() - 1);
+    }
+
+    #[test]
+    fn paste_msg_inserts_multiline_text_without_submitting_and_is_ignored_outside_composer() {
+        let (_dir, mut a) = app();
+        let now = Now::current();
+
+        // Ignored when not composing.
+        let eff = a.on_msg(Msg::Paste("ignored\nline".into()), now);
+        assert!(eff.is_empty() && a.input.value.is_empty());
+
+        // Inserts flattened lines while composing without publishing.
+        a.on_key(key(KeyCode::Char('n')), now);
+        a.err = Some("old error".into());
+        let eff = a.on_msg(Msg::Paste("line1\nline2\r\nline3".into()), now);
+        assert!(eff.is_empty());
+        assert!(a.composing && !a.busy && a.err.is_none());
+        assert_eq!(a.input.value, "line1 line2 line3");
+
+        // Ignored while busy.
+        a.busy = true;
+        let eff = a.on_msg(Msg::Paste(" nope".into()), now);
+        assert!(eff.is_empty());
+        assert_eq!(a.input.value, "line1 line2 line3");
     }
 }

@@ -144,6 +144,8 @@ pub enum Msg {
     Liked(Box<LikedMsg>),
     /// A post deletion finished.
     Deleted(Box<DeletedMsg>),
+    /// Bracketed paste from the terminal.
+    Paste(String),
     /// A page of the accounts being browsed (see [`Effect::LoadFollows`]).
     FollowsPage {
         req: u64,
@@ -316,6 +318,8 @@ pub struct FeedApp {
     // States that block automatic insertion once later phases add them (detail view,
     // composer, busy actions). Always false in Phase 2, but already consulted.
     pub in_post: bool,
+    /// Stays false until #23 draws the composer and updates `hint_items()`.
+    pub(super) compose_enabled: bool,
     pub composing: bool,
     pub reply_to: Option<FeedItem>,
     pub quoting: Option<FeedItem>,
@@ -416,6 +420,7 @@ impl FeedApp {
             fresh: HashMap::new(),
             animating: false,
             in_post: false,
+            compose_enabled: false,
             composing: false,
             reply_to: None,
             quoting: None,
@@ -901,23 +906,25 @@ impl FeedApp {
         match key.code {
             KeyCode::Char('u') => return self.unfollow_key(&confirm),
             KeyCode::Char('F') => return self.open_follows(),
-            KeyCode::Char('n') if self.has_timeline => {
+            KeyCode::Char('n') if self.has_timeline && self.compose_enabled => {
                 self.start_compose(None, None);
                 return Vec::new();
             }
-            KeyCode::Char('r') if self.has_timeline => {
+            KeyCode::Char('r') if self.has_timeline && self.compose_enabled => {
                 if let Some(it) = self.selected() {
                     self.start_compose(Some(it), None);
                 }
                 return Vec::new();
             }
-            KeyCode::Char('t') if self.has_timeline => {
+            KeyCode::Char('t') if self.has_timeline && self.compose_enabled => {
                 if let Some(it) = self.selected().filter(|it| !it.uri.is_empty()) {
                     self.start_compose(None, Some(it));
                 }
                 return Vec::new();
             }
-            KeyCode::Char('h') if self.has_timeline => return self.like_key(),
+            KeyCode::Char('h') if self.has_timeline && self.compose_enabled => {
+                return self.like_key();
+            }
             KeyCode::Char('o') if self.has_timeline => {
                 self.open_key();
                 return Vec::new();
@@ -1027,7 +1034,7 @@ impl FeedApp {
                 None
             }
             KeyCode::Char('U') => return self.undo_key(),
-            KeyCode::Char('d') => return self.delete_key(confirm),
+            KeyCode::Char('d') if self.compose_enabled => return self.delete_key(confirm),
             KeyCode::Char(c @ ('b' | 'f' | 'k')) => {
                 let effects = self.decision_key(c, confirm);
                 if !effects.is_empty() {
@@ -1456,6 +1463,13 @@ impl FeedApp {
             Msg::Posted(msg) => self.apply_posted(*msg),
             Msg::Liked(msg) => self.apply_liked(*msg),
             Msg::Deleted(msg) => self.apply_deleted(*msg, now),
+            Msg::Paste(text) => {
+                if self.composing && !self.busy {
+                    self.input.insert_str(&text);
+                    self.err = None;
+                }
+                Vec::new()
+            }
             Msg::FollowsPage { req, result } => {
                 let Some(b) = self.follows.as_mut().filter(|b| b.req == req) else {
                     return Vec::new();
@@ -3635,10 +3649,8 @@ mod tests {
         // h and l do not navigate in feed mode (h is reserved for like).
         a.on_key(key(KeyCode::Char('l')), now);
         assert_eq!(a.idx, 0);
-        let eff = a.on_key(key(KeyCode::Char('h')), now);
+        a.on_key(key(KeyCode::Char('h')), now);
         assert_eq!(a.idx, 0);
-        assert!(matches!(eff.as_slice(), [Effect::Like(_)]));
-        a.busy = false;
 
         // Up/Down/PgDn/PgUp scroll the right panel.
         a.on_key(key(KeyCode::Down), now);

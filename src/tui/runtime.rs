@@ -9,7 +9,9 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream, KeyEventKind};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -58,7 +60,18 @@ pub struct TerminalGuard;
 impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
-        if let Err(e) = execute!(io::stdout(), EnterAlternateScreen, crossterm::cursor::Hide) {
+        if let Err(e) = execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            crossterm::cursor::Hide
+        ) {
+            let _ = execute!(
+                io::stdout(),
+                crossterm::cursor::Show,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
             let _ = disable_raw_mode(); // partial initialization: undo what succeeded
             return Err(e);
         }
@@ -77,7 +90,12 @@ impl Drop for TerminalGuard {
 pub fn restore_terminal() {
     let mut out = io::stdout();
     let _ = out.write_all(b"\x1b]8;;\x1b\\\x1b[0m");
-    let _ = execute!(out, crossterm::cursor::Show, LeaveAlternateScreen);
+    let _ = execute!(
+        out,
+        crossterm::cursor::Show,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let _ = disable_raw_mode();
     let _ = out.flush();
 }
@@ -537,6 +555,7 @@ pub async fn run(
                     pending.extend(app.on_key(k, Now::current()));
                     Vec::new()
                 }
+                Some(Ok(Event::Paste(text))) => vec![Msg::Paste(text)],
                 Some(Ok(Event::Resize(w, h))) => vec![Msg::Resize(w, h)],
                 Some(Ok(_)) => Vec::new(),
                 Some(Err(e)) => return Err(e),
