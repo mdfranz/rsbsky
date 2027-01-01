@@ -145,15 +145,19 @@ impl FeedApp {
 
         if i == self.cur {
             let sel = th.sel_style();
-            let handle_style = th.heading.map_or(sel, |c| sel.fg(c));
+            let selected_detail = if th.sel_fg.is_none() && th.sel_bg.is_some() {
+                th.heading.map_or(sel, |c| sel.fg(c))
+            } else {
+                sel
+            };
             let mut spans = vec![
                 span(format!("▸ {gutter}{age_padded} "), sel),
                 span(name_part, sel.add_modifier(Modifier::BOLD)),
-                span(handle_part, handle_style),
+                span(handle_part, selected_detail),
             ];
-            for (j, (text, st)) in tags.iter().enumerate() {
+            for (j, (text, _)) in tags.iter().enumerate() {
                 let style = if Some(j) == written_idx {
-                    sel.patch(*st)
+                    selected_detail.add_modifier(Modifier::ITALIC)
                 } else {
                     sel
                 };
@@ -713,6 +717,35 @@ mod tests {
         for (y, expect) in [(2u16, true), (3, true), (4, false), (5, false)] {
             assert_eq!(buf[(40, y)].style().bg == sel_bg, expect, "row {y}");
         }
+        // dark/light/auto keep paired sel_fg on the selected handle and written tag
+        let mut c = app_with(sample(), 90, 24);
+        c.cur = 1; // repost with "· written 5h ago"
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+        render(&c, &mut buf, now());
+        let row_y = 5u16;
+        let row_text = buffer_text(&buf)[row_y as usize].clone();
+        let handle_col = row_text.find("(@carol.test)").unwrap() as u16;
+        let written_col = row_text.find("· written").unwrap() as u16;
+        assert_eq!(buf[(handle_col, row_y)].style().fg, c.theme.sel_fg);
+        assert_eq!(buf[(written_col, row_y)].style().fg, c.theme.sel_fg);
+        assert!(
+            buf[(written_col, row_y)]
+                .style()
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
+        // themes with sel_bg but no sel_fg use heading fg for handle and written tag
+        c.theme = Theme::named("dracula", true, true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+        render(&c, &mut buf, now());
+        assert_eq!(buf[(handle_col, row_y)].style().fg, c.theme.heading);
+        assert_eq!(buf[(written_col, row_y)].style().fg, c.theme.heading);
+        assert!(
+            buf[(written_col, row_y)]
+                .style()
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
         // plain themes select with reverse video instead
         let mut b = app_with(sample(), 70, 24);
         b.theme = Theme::named("ansi", true, true);
