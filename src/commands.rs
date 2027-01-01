@@ -74,6 +74,30 @@ fn parse_since(s: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("bad --since {s:?} (try 48h or 7d)"))
 }
 
+/// Parses a `--since` cutoff as either an RFC 3339 timestamp, a relative day suffix (`7d`,
+/// `1.5d`), or a `humantime` duration (`24h`, `30m`).
+pub fn parse_since_cutoff(s: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    if let Some(days) = s.strip_suffix('d') {
+        let n: f64 = days
+            .parse()
+            .map_err(|_| format!("bad --since {s:?} (try 24h, 7d, or an RFC 3339 timestamp)"))?;
+        if !n.is_finite() || n < 0.0 {
+            return Err(format!(
+                "bad --since {s:?} (try 24h, 7d, or an RFC 3339 timestamp)"
+            ));
+        }
+        return Ok(now - Duration::milliseconds((n * 24.0 * 3_600_000.0) as i64));
+    }
+    humantime::parse_duration(s)
+        .ok()
+        .and_then(|d| Duration::from_std(d).ok())
+        .map(|d| now - d)
+        .ok_or_else(|| format!("bad --since {s:?} (try 24h, 7d, or an RFC 3339 timestamp)"))
+}
+
 /// `rsbsky log`: shows the audit log. Needs no login.
 pub fn run_log(
     args: &LogArgs,
@@ -801,6 +825,204 @@ pub async fn posts_list(
     Ok(())
 }
 
+/// Options for [`timeline_list`].
+#[derive(Debug, Clone, Default)]
+pub struct TimelineOpts {
+    pub since: Option<DateTime<Utc>>,
+    pub max_items: Option<usize>,
+    pub json: bool,
+    pub no_reposts: bool,
+    pub no_replies: bool,
+}
+
+fn item_activity_time(it: &bsky::FeedItem) -> Option<DateTime<Utc>> {
+    let ts = if !it.reposted_at.is_empty() {
+        it.reposted_at.as_str()
+    } else {
+        it.post.created_at.as_str()
+    };
+    DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+#[derive(Serialize)]
+struct TimelineAuthor<'a> {
+    did: &'a str,
+    handle: &'a str,
+    #[serde(rename = "displayName", skip_serializing_if = "str::is_empty")]
+    display_name: &'a str,
+}
+
+#[derive(Serialize)]
+struct TimelineReplyTo<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    uri: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    handle: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct TimelineQuote<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    uri: &'a str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct TimelineLink<'a> {
+    uri: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    title: &'a str,
+}
+
+#[derive(Serialize)]
+struct TimelineStats {
+    likes: i64,
+    reposts: i64,
+    replies: i64,
+    quotes: i64,
+}
+
+#[derive(Serialize)]
+struct TimelineLine<'a> {
+    uri: &'a str,
+    cid: &'a str,
+    url: String,
+    #[serde(rename = "createdAt")]
+    created_at: &'a str,
+    author: TimelineAuthor<'a>,
+    text: &'a str,
+    #[serde(rename = "repostedBy", skip_serializing_if = "str::is_empty")]
+    reposted_by: &'a str,
+    #[serde(rename = "repostedAt", skip_serializing_if = "str::is_empty")]
+    reposted_at: &'a str,
+    #[serde(rename = "replyTo", skip_serializing_if = "Option::is_none")]
+    reply_to: Option<TimelineReplyTo<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quote: Option<TimelineQuote<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<TimelineLink<'a>>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    images: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    attachments: &'a [String],
+    stats: TimelineStats,
+}
+
+/// Prints posts from your home timeline (Following), newest first.
+pub async fn timeline_list(
+    app: &App,
+    opts: &TimelineOpts,
+    now: DateTime<Utc>,
+    out: &mut dyn Write,
+    term_width: Option<usize>,
+) -> Result<(), bsky::Error> {
+    if opts.max_items == Some(0) {
+        return Ok(());
+    }
+    let mut cursor = String::new();
+    let mut printed = 0usize;
+    loop {
+        let limit = if !opts.no_reposts && !opts.no_replies && opts.since.is_none() {
+            match opts.max_items {
+                Some(max) => (max - printed).clamp(1, 100),
+                None => 100,
+            }
+        } else {
+            100
+        };
+        let (items, next) = app.client.get_timeline(&cursor, limit).await?;
+        for it in &items {
+            if opts.no_reposts && !it.by.is_empty() {
+                continue;
+            }
+            if opts.no_replies && it.post.reply {
+                continue;
+            }
+            if opts
+                .since
+                .is_some_and(|cut| item_activity_time(it).is_some_and(|t| t < cut))
+            {
+                continue;
+            }
+            if opts.json {
+                let line = TimelineLine {
+                    uri: &it.uri,
+                    cid: &it.cid,
+                    url: it.post_url(),
+                    created_at: &it.post.created_at,
+                    author: TimelineAuthor {
+                        did: &it.author.did,
+                        handle: &it.author.handle,
+                        display_name: &it.author.display_name,
+                    },
+                    text: &it.post.text,
+                    reposted_by: &it.by,
+                    reposted_at: &it.reposted_at,
+                    reply_to: it.post.reply.then_some(TimelineReplyTo {
+                        uri: &it.parent.uri,
+                        handle: &it.post.parent_handle,
+                        text: &it.post.parent_text,
+                    }),
+                    quote: (!it.post.quote.is_empty()).then_some(TimelineQuote {
+                        uri: &it.post.quote_uri,
+                        text: &it.post.quote,
+                    }),
+                    link: it.post.link.as_ref().map(|l| TimelineLink {
+                        uri: &l.uri,
+                        title: &l.title,
+                    }),
+                    images: &it.post.images,
+                    attachments: &it.post.attach,
+                    stats: TimelineStats {
+                        likes: it.stats.likes,
+                        reposts: it.stats.reposts,
+                        replies: it.stats.replies,
+                        quotes: it.stats.quotes,
+                    },
+                };
+                if let Ok(s) = serde_json::to_string(&line) {
+                    let _ = writeln!(out, "{s}");
+                }
+            } else {
+                let handle = sanitize(&it.author.handle);
+                let who = if it.by.is_empty() {
+                    format!("@{handle}")
+                } else {
+                    format!("@{handle} (reposted by @{})", sanitize(&it.by))
+                };
+                let mut body = format_post(&it.post, now);
+                if !it.post.quote.is_empty() {
+                    body.push_str(&format!("  ▎ {}", collapse_ws(&sanitize(&it.post.quote))));
+                }
+                let mut line = format!("{who:<34} {body}");
+                if let Some(tw) = term_width {
+                    line = truncate_width(&line, tw.saturating_sub(1));
+                }
+                let _ = writeln!(out, "{line}");
+            }
+            printed += 1;
+            if opts.max_items.is_some_and(|max| printed >= max) {
+                return Ok(());
+            }
+        }
+        if next.is_empty() || next == cursor || items.is_empty() {
+            break;
+        }
+        if let Some(cut) = opts.since
+            && let Some(last_ts) = items.iter().rev().find_map(item_activity_time)
+            && last_ts < cut
+        {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +1096,75 @@ mod tests {
                 .unwrap_err(),
             "that post isn't yours; only your own posts can be deleted"
         );
+    }
+
+    #[test]
+    fn parse_since_cutoff_cases() {
+        let now = DateTime::parse_from_rfc3339("2027-01-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            parse_since_cutoff("24h", now).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-31T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(
+            parse_since_cutoff("30m", now).unwrap(),
+            DateTime::parse_from_rfc3339("2027-01-01T11:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(
+            parse_since_cutoff("7d", now).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(
+            parse_since_cutoff("1.5d", now).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(
+            parse_since_cutoff("2026-12-30T05:00:00+02:00", now).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-30T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(
+            parse_since_cutoff("2026-12-30T03:00:00Z", now).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-30T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        for bad in ["", "nope", "-5d", "NaNd", "infd"] {
+            assert!(
+                parse_since_cutoff(bad, now).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_activity_time_prefers_reposted_at() {
+        let mut it = bsky::FeedItem::default();
+        it.post.created_at = "2026-01-01T00:00:00Z".into();
+        assert_eq!(
+            item_activity_time(&it).unwrap(),
+            DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        it.reposted_at = "2027-01-01T11:55:00Z".into();
+        assert_eq!(
+            item_activity_time(&it).unwrap(),
+            DateTime::parse_from_rfc3339("2027-01-01T11:55:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        it.reposted_at = "not-a-timestamp".into();
+        assert!(item_activity_time(&it).is_none());
     }
 }

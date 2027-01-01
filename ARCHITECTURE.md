@@ -10,7 +10,7 @@ rsbsky is one binary plus a library crate. `src/main.rs` is four lines; everythi
 graph TD
     subgraph "Front ends"
         TUI[src/tui: feed, review & posts views\nstate machine + composer + renderer + runtime]
-        CMD[src/commands.rs: list, show, block, follow,\nkeep, baseline, log, posts --list/--json,\npost, delete-post, like, unlike]
+        CMD[src/commands.rs: timeline, list, show, block, follow,\nkeep, baseline, log, posts --list/--json,\npost, delete-post, like, unlike]
         FEED[src/cli.rs: feed --list]
     end
 
@@ -45,7 +45,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 | Module | Responsibility |
 |--------|----------------|
 | `cli` | clap definitions, environment resolution, dispatch order, exit codes, `feed --list` and `format_post` |
-| `commands` | The headless subcommands: `log`, `list`, `baseline`, `show`, `posts --list/--json`, `post / delete-post / like / unlike`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
+| `commands` | The headless subcommands: `timeline`, `log`, `list`, `baseline`, `show`, `posts --list/--json`, `post / delete-post / like / unlike`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
 | `app` | `App` (client + state + audit): `is_new`, `feed_candidates`, `followers`, and `create_for` / `delete_for` / `viewer_uri` mapping a decision to a block or follow record |
 | `bsky` | `Client` (XRPC), and the data model: `Profile`, `Post`, `FeedItem`, `Repost` in `profile.rs`, `post.rs`, `feed.rs`; record writes in `records.rs` |
 | `store` | `State` (`state.json`, file-locked atomic writes via `<state_path>.lock`, reload-before-mutate, `put_missing`, rollback), `Audit` (`audit.jsonl` writer and reader), `Config` (`config.json`), `credentials` (Windows Credential Manager via `advapi32.dll`), and the default file locations |
@@ -61,7 +61,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 1. `log`, `themes`, and `config` run immediately and **need no login**.
 2. For `feed`, `posts` and `review` the theme is validated *before* credentials are read, so an unknown `--theme` or `BSKYBAN_THEME` exits 2 without a password or the network. Printed lists (`feed --list`, `posts --list/--json`) deliberately ignore `BSKYBAN_THEME`.
 3. `BSKY_HANDLE` / `BSKY_APP_PASSWORD` are read, the state and audit paths resolved, `state.json` loaded, and `Client::login` creates a session.
-4. The command runs: `feed --list` and `posts --list/--json` print, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, `posts` starts the single-tab own-posts TUI, and the rest (`log`, `list`, `baseline`, `show`, `block/unblock/follow/unfollow/keep`, `post/delete-post/like/unlike`) go through `commands::Ctx`. No temporary command stubs remain.
+4. The command runs: `feed --list` and `posts --list/--json` print, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, `posts` starts the single-tab own-posts TUI, and the rest (`timeline`, `log`, `list`, `baseline`, `show`, `block/unblock/follow/unfollow/keep`, `post/delete-post/like/unlike`) go through `commands` / `commands::Ctx`. No temporary command stubs remain.
 
 Exit codes: `0` ok, `1` failure, `2` usage. clap handles flag and subcommand errors; `CliError::{Usage, Failure, Plain}` carries the rest. Option validation that Go did after login (a missing identifier) happens before it here, which is a documented difference.
 

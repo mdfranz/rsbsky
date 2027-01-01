@@ -66,6 +66,8 @@ pub enum Cmd {
     Review(ReviewArgs),
     /// Browse your own posts (TUI), or print them
     Posts(PostsArgs),
+    /// Print posts from your home timeline (Following)
+    Timeline(TimelineArgs),
     /// List followers needing a decision
     List(ListArgs),
     /// Show the audit log (no login needed)
@@ -155,6 +157,25 @@ pub struct PostsArgs {
     /// How many posts to print
     #[arg(short = 'n', long = "count", default_value_t = 20)]
     pub n: i64,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct TimelineArgs {
+    /// Only items newer than this (e.g. 12h, 24h, 7d, or RFC 3339 timestamp)
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Max posts to print (default 50, or all matching items when --since is set)
+    #[arg(short = 'n', long = "count")]
+    pub n: Option<usize>,
+    /// JSON Lines output
+    #[arg(long)]
+    pub json: bool,
+    /// Exclude reposts
+    #[arg(long)]
+    pub no_reposts: bool,
+    /// Exclude replies
+    #[arg(long)]
+    pub no_replies: bool,
 }
 
 #[derive(Args, Debug)]
@@ -352,6 +373,7 @@ impl Cli {
             None | Some(Cmd::Feed(_)) => "feed",
             Some(Cmd::Review(_)) => "review",
             Some(Cmd::Posts(_)) => "posts",
+            Some(Cmd::Timeline(_)) => "timeline",
             Some(Cmd::List(_)) => "list",
             Some(Cmd::Log(_)) => "log",
             Some(Cmd::Themes) => "themes",
@@ -854,10 +876,18 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
     };
 
     // TUI-style commands validate their options before credentials are looked at.
+    let now = Utc::now();
+    let mut timeline_cutoff = None;
     match &cmd {
         Cmd::Feed(a) => check_theme(a.theme.as_deref(), theme_default, a.list)?,
         Cmd::Posts(a) => check_theme(a.theme.as_deref(), theme_default, a.list || a.json)?,
         Cmd::Review(a) => check_theme(a.theme.as_deref(), theme_default, false)?,
+        Cmd::Timeline(a) => {
+            if let Some(s) = a.since.as_deref().filter(|s| !s.is_empty()) {
+                timeline_cutoff =
+                    Some(commands::parse_since_cutoff(s, now).map_err(CliError::Usage)?);
+            }
+        }
         Cmd::Post(a)
             if a.text.first().map(String::as_str) != Some("-")
                 && a.text.join(" ").trim().is_empty() =>
@@ -949,6 +979,17 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
         }
         Cmd::Posts(a) if a.list || a.json => {
             commands::posts_list(&app, a.n, a.json, out, terminal_width()).await?;
+            Ok(())
+        }
+        Cmd::Timeline(a) => {
+            let opts = commands::TimelineOpts {
+                since: timeline_cutoff,
+                max_items: a.n.or_else(|| timeline_cutoff.is_none().then_some(50)),
+                json: a.json,
+                no_reposts: a.no_reposts,
+                no_replies: a.no_replies,
+            };
+            commands::timeline_list(&app, &opts, now, out, terminal_width()).await?;
             Ok(())
         }
         Cmd::Posts(a) => {
@@ -1337,5 +1378,45 @@ mod tests {
                 })
             }))
         ));
+    }
+
+    #[test]
+    fn timeline_cli_flags() {
+        let c = Cli::try_parse_from(["rsbsky", "timeline"]).unwrap();
+        assert_eq!(c.command_name(), "timeline");
+        let Some(Cmd::Timeline(a)) = c.command else {
+            panic!("expected timeline command");
+        };
+        assert!(a.since.is_none());
+        assert!(a.n.is_none());
+        assert!(!a.json && !a.no_reposts && !a.no_replies);
+
+        let c = Cli::try_parse_from([
+            "rsbsky",
+            "timeline",
+            "--since",
+            "24h",
+            "-n",
+            "15",
+            "--json",
+            "--no-reposts",
+            "--no-replies",
+        ])
+        .unwrap();
+        let Some(Cmd::Timeline(a)) = c.command else {
+            panic!("expected timeline command");
+        };
+        assert_eq!(a.since.as_deref(), Some("24h"));
+        assert_eq!(a.n, Some(15));
+        assert!(a.json && a.no_reposts && a.no_replies);
+
+        let c = Cli::try_parse_from(["rsbsky", "timeline", "--count", "0"]).unwrap();
+        let Some(Cmd::Timeline(a)) = c.command else {
+            panic!("expected timeline command");
+        };
+        assert_eq!(a.n, Some(0));
+
+        assert!(Cli::try_parse_from(["rsbsky", "timeline", "--pages", "2"]).is_err());
+        assert!(Cli::try_parse_from(["rsbsky", "timeline", "--count", "-1"]).is_err());
     }
 }
