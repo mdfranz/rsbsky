@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,10 +178,11 @@ impl State {
 
     fn ensure_dir(&self) -> std::io::Result<()> {
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(dir)?;
         }
         Ok(())
     }
@@ -210,12 +212,11 @@ impl State {
         let (tmp, mut f) = loop {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = dir.join(format!(".{base}-{pid}-{seq}"));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&candidate)
-            {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            match opts.open(&candidate) {
                 Ok(file) => break (candidate, file),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -246,12 +247,15 @@ impl State {
         self.ensure_dir()?;
         // Keep the lock file in place so every writer locks the same inode, even when
         // state.json is replaced by rename.
-        let lock = std::fs::OpenOptions::new()
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts
             .read(true)
             .write(true)
             .create(true)
-            .truncate(false)
-            .mode(0o600)
+            .truncate(false);
+        #[cfg(unix)]
+        lock_opts.mode(0o600);
+        let lock = lock_opts
             .open(self.lock_path())
             .map_err(|e| std::io::Error::new(e.kind(), format!("open state lock: {e}")))?;
         lock.lock()
@@ -408,15 +412,23 @@ mod tests {
 
     #[test]
     fn save_creates_private_directory_and_file() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new/state.json");
         let mut s = State::new(&path);
         s.set("did:a", "a", "kept").unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(&s.lock_path()), 0o600);
-        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(&s.lock_path()), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(path.is_file());
+            assert!(s.lock_path().is_file());
+        }
     }
 
     #[test]

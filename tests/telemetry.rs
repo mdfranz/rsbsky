@@ -6,7 +6,11 @@ use std::process::Command;
 
 #[test]
 fn logfire_export_is_opt_in_private_and_harmless() {
-    if Command::new("python3").arg("--version").output().is_err() {
+    if !Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         eprintln!("python3 not found; skipping");
         return;
     }

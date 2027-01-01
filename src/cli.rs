@@ -3,7 +3,7 @@
 //! Syntax is idiomatic clap (see `docs/compat.md`); environment variables, command names,
 //! flag names/defaults, exit codes (0 ok, 1 error, 2 usage) and file formats match bskyban.
 
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use tracing::Instrument;
 use crate::app::App;
 use crate::bsky::{self, Client, Post};
 use crate::commands;
-use crate::store::{self, State};
+use crate::store::{self, Config, State, credentials};
 use crate::telemetry::Telemetry;
 use crate::termtext::{collapse_ws, human_age, sanitize, truncate_width};
 use crate::tui::{self, theme};
@@ -24,16 +24,22 @@ use crate::tui::{self, theme};
 pub const MIN_REFRESH: Duration = Duration::from_secs(10);
 
 const AFTER_HELP: &str = "\
+Configuration:
+  Run `rsbsky config set` to save defaults in config.json and (on Windows) store
+  your app password encrypted in Windows Credential Manager.
+  Precedence: CLI flags > environment variables > config / Credential Manager > defaults.
+
 Environment:
-  BSKY_HANDLE, BSKY_APP_PASSWORD   required (use an app password)
+  BSKY_HANDLE, BSKY_APP_PASSWORD   required (or `rsbsky config set`)
   BSKY_PDS                         optional, default https://bsky.social
-  BSKYBAN_STATE                    optional state file (default ~/.local/state/bskyban/state.json)
-  BSKYBAN_AUDIT                    optional audit log (default ~/.local/state/bskyban/audit.jsonl)
+  BSKYBAN_CONFIG                   optional config file (default <state dir>/config.json)
+  BSKYBAN_STATE                    optional state file (default <state dir>/state.json)
+  BSKYBAN_AUDIT                    optional audit log (default <state dir>/audit.jsonl)
   XDG_STATE_HOME                   moves the default state directory (must be absolute)
   BSKYBAN_FANCY                    1 = same as --fancy (highlight newly inserted posts)
   BSKYBAN_MOTION                   0 = disable animations
   BSKYBAN_THEME                    auto (default), dark, light, ansi, dracula, catppuccin
-  BROWSER                          opener for links (default open / xdg-open)
+  BROWSER                          opener for links (default open / rundll32 / xdg-open)
   NO_COLOR                         disable colour";
 
 #[derive(Parser, Debug)]
@@ -66,6 +72,8 @@ pub enum Cmd {
     Log(LogArgs),
     /// Preview colour themes (no login needed)
     Themes,
+    /// Manage saved configuration and credentials (no login needed)
+    Config(ConfigArgs),
     /// Mark all current non-followed followers as old
     Baseline,
     /// Show a profile and its recent posts
@@ -204,6 +212,84 @@ pub struct PostRefsArgs {
     pub posts: Vec<String>,
 }
 
+#[derive(Args, Debug)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// Save configuration defaults and (on Windows) store your app password securely
+    Set(ConfigSetArgs),
+    /// Show current configuration and whether a password is stored
+    Show,
+    /// Remove config.json and any stored app password
+    Clear(ConfigClearArgs),
+    /// Print the path to config.json
+    Path,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ConfigSetArgs {
+    /// Default Bluesky handle
+    #[arg(long)]
+    pub handle: Option<String>,
+    /// Default PDS URL (e.g. https://bsky.social)
+    #[arg(long)]
+    pub pds: Option<String>,
+    /// Default colour theme
+    #[arg(long)]
+    pub theme: Option<String>,
+    /// Default --fancy setting (true/false)
+    #[arg(long)]
+    pub fancy: Option<bool>,
+    /// Default animation setting (true/false)
+    #[arg(long)]
+    pub motion: Option<bool>,
+    /// Default state file path
+    #[arg(long)]
+    pub state: Option<String>,
+    /// Default audit log path
+    #[arg(long)]
+    pub audit: Option<String>,
+    /// Default browser opener command
+    #[arg(long)]
+    pub browser: Option<String>,
+    /// Prompt interactively for the app password (hidden input)
+    #[arg(long, conflicts_with = "password_stdin")]
+    pub password: bool,
+    /// Read the app password from stdin (useful for scripting)
+    #[arg(long, conflicts_with = "password")]
+    pub password_stdin: bool,
+    /// Remove a saved key (handle, pds, theme, fancy, motion, state, audit, browser, password)
+    #[arg(long)]
+    pub unset: Vec<String>,
+}
+
+impl ConfigSetArgs {
+    fn has_any(&self) -> bool {
+        self.handle.is_some()
+            || self.pds.is_some()
+            || self.theme.is_some()
+            || self.fancy.is_some()
+            || self.motion.is_some()
+            || self.state.is_some()
+            || self.audit.is_some()
+            || self.browser.is_some()
+            || self.password
+            || self.password_stdin
+            || !self.unset.is_empty()
+    }
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ConfigClearArgs {
+    /// Only delete the stored app password, keeping config.json
+    #[arg(long)]
+    pub password_only: bool,
+}
+
 /// `0` turns refresh off; anything else needs a unit (`30s`, `1m`) and at least 10 seconds.
 fn parse_refresh(s: &str) -> Result<Duration, String> {
     if s == "0" {
@@ -269,6 +355,7 @@ impl Cli {
             Some(Cmd::List(_)) => "list",
             Some(Cmd::Log(_)) => "log",
             Some(Cmd::Themes) => "themes",
+            Some(Cmd::Config(_)) => "config",
             Some(Cmd::Baseline) => "baseline",
             Some(Cmd::Show { .. }) => "show",
             Some(Cmd::Block(_)) => "block",
@@ -332,18 +419,343 @@ async fn run_reporting(cli: Cli, out: &mut dyn Write) -> i32 {
     }
 }
 
-/// Validates `--theme` and `BSKYBAN_THEME` before any credential check. Printed lists
-/// ignore the environment default (`posts --json` is headless; `feed --json` alone is not).
-fn check_theme(flag: Option<&str>, headless: bool) -> Result<(), CliError> {
+fn config_path() -> Result<PathBuf, String> {
+    match env("BSKYBAN_CONFIG") {
+        p if !p.is_empty() => Ok(PathBuf::from(p)),
+        _ => store::default_config_path(),
+    }
+}
+
+fn load_config() -> Result<Config, CliError> {
+    let Ok(path) = config_path() else {
+        return Ok(Config::default());
+    };
+    Config::load(&path).map_err(CliError::Failure)
+}
+
+/// Validates `--theme` and the fallback theme (`BSKYBAN_THEME` or `config.json`) before any
+/// credential check. Printed lists ignore defaults (`posts --json` is headless; `feed --json`
+/// alone is not).
+fn check_theme(flag: Option<&str>, theme_default: &str, headless: bool) -> Result<(), CliError> {
     let r = if headless {
         match flag.filter(|f| !f.is_empty()) {
             Some(f) => theme::by_name(f).map(|_| ()),
             None => Ok(()),
         }
     } else {
-        theme::resolve(flag, &env("BSKYBAN_THEME")).map(|_| ())
+        theme::resolve(flag, theme_default).map(|_| ())
     };
     r.map_err(|e| CliError::Usage(e.to_string()))
+}
+
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> std::io::Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+fn prompt_line(label: &str) -> Result<String, CliError> {
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{label}").map_err(|e| CliError::Failure(e.to_string()))?;
+    stderr
+        .flush()
+        .map_err(|e| CliError::Failure(e.to_string()))?;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| CliError::Failure(e.to_string()))?;
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+fn prompt_password(label: &str) -> Result<String, CliError> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{label}").map_err(|e| CliError::Failure(e.to_string()))?;
+    stderr
+        .flush()
+        .map_err(|e| CliError::Failure(e.to_string()))?;
+
+    let _guard = RawModeGuard::enter().map_err(|e| CliError::Failure(e.to_string()))?;
+    let mut buf = String::new();
+    loop {
+        match read().map_err(|e| CliError::Failure(e.to_string()))? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break,
+                KeyCode::Esc => {
+                    drop(_guard);
+                    let _ = writeln!(stderr);
+                    return Err(CliError::Plain("cancelled".into()));
+                }
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    drop(_guard);
+                    let _ = writeln!(stderr);
+                    return Err(CliError::Plain("cancelled".into()));
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c)
+                    if !k.modifiers.contains(KeyModifiers::CONTROL)
+                        && !k.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buf.push(c);
+                }
+                _ => {}
+            },
+            Event::Paste(s) => {
+                for ch in s.chars() {
+                    if ch != '\r' && ch != '\n' {
+                        buf.push(ch);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(_guard);
+    let _ = writeln!(stderr);
+    Ok(buf)
+}
+
+fn read_password_from_stdin() -> Result<String, CliError> {
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| CliError::Failure(e.to_string()))?;
+    Ok(line.trim().to_string())
+}
+
+fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
+    match &args.command {
+        ConfigCmd::Path => {
+            let path = config_path().map_err(CliError::Failure)?;
+            writeln!(out, "{}", path.display()).map_err(|e| CliError::Failure(e.to_string()))?;
+            Ok(())
+        }
+        ConfigCmd::Show => {
+            let path = config_path().map_err(CliError::Failure)?;
+            let cfg = Config::load(&path).map_err(CliError::Failure)?;
+            fn show(v: Option<&str>) -> &str {
+                v.unwrap_or("(not set)")
+            }
+            let show_bool = |v: Option<bool>| match v {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "(not set)",
+            };
+            let pw_status = match cfg.handle.as_deref() {
+                Some(h) if !h.is_empty() => match credentials::get_password(h) {
+                    Ok(Some(_)) => format!("stored ({})", credentials::backend_name()),
+                    Ok(None) => "not stored".into(),
+                    Err(e) => format!("error ({})", sanitize(&e)),
+                },
+                _ => "not stored".into(),
+            };
+            let lines = [
+                format!("config:   {}", path.display()),
+                format!("secrets:  {}", credentials::backend_name()),
+                format!("handle:   {}", show(cfg.handle.as_deref())),
+                format!("password: {pw_status}"),
+                format!("pds:      {}", show(cfg.pds.as_deref())),
+                format!("theme:    {}", show(cfg.theme.as_deref())),
+                format!("fancy:    {}", show_bool(cfg.fancy)),
+                format!("motion:   {}", show_bool(cfg.motion)),
+                format!("state:    {}", show(cfg.state.as_deref())),
+                format!("audit:    {}", show(cfg.audit.as_deref())),
+                format!("browser:  {}", show(cfg.browser.as_deref())),
+            ];
+            for line in lines {
+                writeln!(out, "{line}").map_err(|e| CliError::Failure(e.to_string()))?;
+            }
+            Ok(())
+        }
+        ConfigCmd::Set(set) => {
+            let path = config_path().map_err(CliError::Failure)?;
+            let mut cfg = Config::load(&path).map_err(CliError::Failure)?;
+            let prev_handle = cfg.handle.clone();
+
+            if !set.has_any() {
+                if !std::io::stdin().is_terminal() {
+                    return Err(CliError::Usage(
+                        "pass options to `rsbsky config set` or run interactively in a terminal"
+                            .into(),
+                    ));
+                }
+                let current_handle = cfg.handle.as_deref().unwrap_or("");
+                let handle_prompt = if current_handle.is_empty() {
+                    "Bluesky handle: ".to_string()
+                } else {
+                    format!("Bluesky handle [{current_handle}]: ")
+                };
+                let entered_handle = prompt_line(&handle_prompt)?;
+                if !entered_handle.trim().is_empty() {
+                    cfg.handle = Some(credentials::normalize_handle(&entered_handle));
+                }
+                if cfg.handle.as_deref().unwrap_or("").is_empty() {
+                    return Err(CliError::Usage("handle must not be empty".into()));
+                }
+                if credentials::is_supported() {
+                    let pw = prompt_password("App password (leave blank to keep unchanged): ")?;
+                    if !pw.is_empty() {
+                        credentials::set_password(cfg.handle.as_deref().unwrap(), &pw)
+                            .map_err(CliError::Failure)?;
+                        writeln!(out, "saved password in {}", credentials::backend_name())
+                            .map_err(|e| CliError::Failure(e.to_string()))?;
+                    }
+                }
+                let current_pds = cfg.pds.as_deref().unwrap_or("https://bsky.social");
+                let entered_pds = prompt_line(&format!("PDS URL [{current_pds}]: "))?;
+                if !entered_pds.trim().is_empty() {
+                    cfg.pds = Some(entered_pds.trim().to_string());
+                }
+                let current_theme = cfg.theme.as_deref().unwrap_or("auto");
+                let entered_theme = prompt_line(&format!("Theme [{current_theme}]: "))?;
+                if !entered_theme.trim().is_empty() {
+                    let t = entered_theme.trim();
+                    let canonical =
+                        theme::by_name(t).map_err(|e| CliError::Usage(e.to_string()))?;
+                    cfg.theme = Some(canonical.to_string());
+                }
+                cfg.save(&path)
+                    .map_err(|e| CliError::Failure(e.to_string()))?;
+                writeln!(out, "saved {}", path.display())
+                    .map_err(|e| CliError::Failure(e.to_string()))?;
+                return Ok(());
+            }
+
+            let mut unset_password = false;
+            for key in &set.unset {
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "handle" => cfg.handle = None,
+                    "pds" => cfg.pds = None,
+                    "theme" => cfg.theme = None,
+                    "fancy" => cfg.fancy = None,
+                    "motion" => cfg.motion = None,
+                    "state" => cfg.state = None,
+                    "audit" => cfg.audit = None,
+                    "browser" => cfg.browser = None,
+                    "password" => unset_password = true,
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unknown config key {other:?} (expected handle, pds, theme, fancy, motion, state, audit, browser, or password)"
+                        )));
+                    }
+                }
+            }
+
+            if let Some(h) = &set.handle {
+                let norm = credentials::normalize_handle(h);
+                if norm.is_empty() {
+                    return Err(CliError::Usage("handle must not be empty".into()));
+                }
+                cfg.handle = Some(norm);
+            }
+            if let Some(p) = &set.pds {
+                cfg.pds = Some(p.trim().to_string());
+            }
+            if let Some(t) = &set.theme {
+                let canonical =
+                    theme::by_name(t.trim()).map_err(|e| CliError::Usage(e.to_string()))?;
+                cfg.theme = Some(canonical.to_string());
+            }
+            if let Some(v) = set.fancy {
+                cfg.fancy = Some(v);
+            }
+            if let Some(v) = set.motion {
+                cfg.motion = Some(v);
+            }
+            if let Some(v) = &set.state {
+                cfg.state = Some(v.clone());
+            }
+            if let Some(v) = &set.audit {
+                cfg.audit = Some(v.clone());
+            }
+            if let Some(v) = &set.browser {
+                cfg.browser = Some(v.clone());
+            }
+
+            if unset_password {
+                if let Some(h) = prev_handle.as_deref().or(cfg.handle.as_deref()) {
+                    credentials::delete_password(h).map_err(CliError::Failure)?;
+                }
+                writeln!(out, "removed stored password")
+                    .map_err(|e| CliError::Failure(e.to_string()))?;
+            }
+
+            if set.password || set.password_stdin {
+                let handle = cfg.handle.as_deref().unwrap_or("");
+                if handle.is_empty() {
+                    return Err(CliError::Usage(
+                        "set --handle first (or pass --handle alongside --password)".into(),
+                    ));
+                }
+                let pw = if set.password {
+                    if !std::io::stdin().is_terminal() {
+                        return Err(CliError::Usage(
+                            "--password requires a terminal (use --password-stdin when piping)"
+                                .into(),
+                        ));
+                    }
+                    prompt_password("App password: ")?
+                } else {
+                    read_password_from_stdin()?
+                };
+                if pw.is_empty() {
+                    return Err(CliError::Usage("password must not be empty".into()));
+                }
+                credentials::set_password(handle, &pw).map_err(CliError::Failure)?;
+                writeln!(out, "saved password in {}", credentials::backend_name())
+                    .map_err(|e| CliError::Failure(e.to_string()))?;
+            }
+
+            cfg.save(&path)
+                .map_err(|e| CliError::Failure(e.to_string()))?;
+            writeln!(out, "saved {}", path.display())
+                .map_err(|e| CliError::Failure(e.to_string()))?;
+            Ok(())
+        }
+        ConfigCmd::Clear(clear) => {
+            let path = config_path().map_err(CliError::Failure)?;
+            let cfg = Config::load(&path).unwrap_or_default();
+            let removed_pw = match cfg.handle.as_deref() {
+                Some(h) if !h.is_empty() => {
+                    credentials::delete_password(h).map_err(CliError::Failure)?
+                }
+                _ => false,
+            };
+            if clear.password_only {
+                let msg = if removed_pw {
+                    "removed stored password"
+                } else {
+                    "no stored password found"
+                };
+                writeln!(out, "{msg}").map_err(|e| CliError::Failure(e.to_string()))?;
+                return Ok(());
+            }
+            let removed_cfg =
+                Config::remove(&path).map_err(|e| CliError::Failure(e.to_string()))?;
+            let msg = match (removed_cfg, removed_pw) {
+                (true, true) => "removed config.json and stored password",
+                (true, false) => "removed config.json",
+                (false, true) => "removed stored password",
+                (false, false) => "nothing to remove",
+            };
+            writeln!(out, "{msg}").map_err(|e| CliError::Failure(e.to_string()))?;
+            Ok(())
+        }
+    }
 }
 
 pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
@@ -358,19 +770,31 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
 
     // Commands that never log in.
     match &cmd {
-        Cmd::Log(a) => return commands::run_log(a, out),
         Cmd::Themes => {
             let ansi = std::io::stdout().is_terminal();
             return theme::print_themes(out, ansi).map_err(|e| CliError::Failure(e.to_string()));
         }
+        Cmd::Config(a) => return run_config(a, out),
+        Cmd::Log(a) => {
+            let cfg = load_config()?;
+            return commands::run_log(a, cfg.audit.as_deref(), out);
+        }
         _ => {}
     }
 
+    let cfg = load_config()?;
+    let env_theme = env("BSKYBAN_THEME");
+    let theme_default = if !env_theme.is_empty() {
+        env_theme.as_str()
+    } else {
+        cfg.theme.as_deref().unwrap_or("")
+    };
+
     // TUI-style commands validate their options before credentials are looked at.
     match &cmd {
-        Cmd::Feed(a) => check_theme(a.theme.as_deref(), a.list)?,
-        Cmd::Posts(a) => check_theme(a.theme.as_deref(), a.list || a.json)?,
-        Cmd::Review(a) => check_theme(a.theme.as_deref(), false)?,
+        Cmd::Feed(a) => check_theme(a.theme.as_deref(), theme_default, a.list)?,
+        Cmd::Posts(a) => check_theme(a.theme.as_deref(), theme_default, a.list || a.json)?,
+        Cmd::Review(a) => check_theme(a.theme.as_deref(), theme_default, false)?,
         Cmd::Post(a)
             if a.text.first().map(String::as_str) != Some("-")
                 && a.text.join(" ").trim().is_empty() =>
@@ -380,25 +804,53 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
         _ => {}
     }
 
-    let (handle, password) = (env("BSKY_HANDLE"), env("BSKY_APP_PASSWORD"));
+    let handle = match env("BSKY_HANDLE") {
+        h if !h.is_empty() => h,
+        _ => cfg.handle.clone().unwrap_or_default(),
+    };
+    let password = match env("BSKY_APP_PASSWORD") {
+        p if !p.is_empty() => p,
+        _ if !handle.is_empty() => credentials::get_password(&handle)
+            .map_err(CliError::Failure)?
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
     if handle.is_empty() || password.is_empty() {
         return Err(CliError::Plain(
             "BSKY_HANDLE and BSKY_APP_PASSWORD must be set".into(),
         ));
     }
     let pds = match env("BSKY_PDS") {
-        p if p.is_empty() => "https://bsky.social".to_string(),
-        p => p,
+        p if !p.is_empty() => p,
+        _ => cfg
+            .pds
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://bsky.social".to_string()),
     };
     let state_path = match env("BSKYBAN_STATE") {
-        p if p.is_empty() => store::default_state_path().map_err(CliError::Failure)?,
-        p => PathBuf::from(p),
+        p if !p.is_empty() => PathBuf::from(p),
+        _ => match cfg.state.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => store::default_state_path().map_err(CliError::Failure)?,
+        },
     };
-    // The audit path is resolved now (and can fail) exactly as in bskyban, even though
-    // audit writing arrives in Phase 2.
     let audit_path = match env("BSKYBAN_AUDIT") {
-        p if p.is_empty() => store::default_audit_path().map_err(CliError::Failure)?,
-        p => PathBuf::from(p),
+        p if !p.is_empty() => PathBuf::from(p),
+        _ => match cfg.audit.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => store::default_audit_path().map_err(CliError::Failure)?,
+        },
+    };
+    let fancy_default = if !env("BSKYBAN_FANCY").is_empty() {
+        env_on("BSKYBAN_FANCY")
+    } else {
+        cfg.fancy.unwrap_or(false)
+    };
+    let motion_enabled = if !env("BSKYBAN_MOTION").is_empty() {
+        !env_off("BSKYBAN_MOTION")
+    } else {
+        cfg.motion.unwrap_or(true)
     };
     let state = State::load(state_path).map_err(|e| CliError::Failure(e.to_string()))?;
     let mut client = Client::new(&pds);
@@ -424,15 +876,16 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                     "the feed view needs a terminal (use --list for plain output)".into(),
                 ));
             }
-            let name = theme::resolve(a.theme.as_deref(), &env("BSKYBAN_THEME"))
+            let name = theme::resolve(a.theme.as_deref(), theme_default)
                 .map_err(|e| CliError::Usage(e.to_string()))?;
             let opts = tui::FeedOptions {
                 theme: name,
                 refresh: a.refresh,
-                fancy: a.fancy || env_on("BSKYBAN_FANCY"),
-                motion: !env_off("BSKYBAN_MOTION"),
+                fancy: a.fancy || fancy_default,
+                motion: motion_enabled,
                 pages: a.pages as usize,
                 backlog: a.backlog,
+                browser: cfg.browser.clone(),
             };
             tui::run_feed(app, opts)
                 .await
@@ -448,13 +901,14 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                     "the posts view needs a terminal (use --list for plain output)".into(),
                 ));
             }
-            let name = theme::resolve(a.theme.as_deref(), &env("BSKYBAN_THEME"))
+            let name = theme::resolve(a.theme.as_deref(), theme_default)
                 .map_err(|e| CliError::Usage(e.to_string()))?;
             let opts = tui::PostsOptions {
                 theme: name,
                 refresh: a.refresh,
-                fancy: a.fancy || env_on("BSKYBAN_FANCY"),
-                motion: !env_off("BSKYBAN_MOTION"),
+                fancy: a.fancy || fancy_default,
+                motion: motion_enabled,
+                browser: cfg.browser.clone(),
             };
             tui::run_posts(app, opts)
                 .await
@@ -466,12 +920,13 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                     "the review view needs a terminal (use list for plain output)".into(),
                 ));
             }
-            let name = theme::resolve(a.theme.as_deref(), &env("BSKYBAN_THEME"))
+            let name = theme::resolve(a.theme.as_deref(), theme_default)
                 .map_err(|e| CliError::Usage(e.to_string()))?;
             let opts = tui::ReviewOptions {
                 theme: name,
                 backlog: a.backlog,
-                motion: !env_off("BSKYBAN_MOTION"),
+                motion: motion_enabled,
+                browser: cfg.browser.clone(),
             };
             tui::run_review(app, a.since, opts)
                 .await
@@ -759,5 +1214,72 @@ mod tests {
         assert!(is_env_off("no"));
         assert!(is_env_off("off"));
         assert!(is_env_off(" OFF "));
+    }
+
+    #[test]
+    fn config_cli_flags() {
+        assert!(matches!(
+            Cli::try_parse_from(["rsbsky", "config", "path"])
+                .unwrap()
+                .command,
+            Some(Cmd::Config(ConfigArgs {
+                command: ConfigCmd::Path
+            }))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["rsbsky", "config", "show"])
+                .unwrap()
+                .command,
+            Some(Cmd::Config(ConfigArgs {
+                command: ConfigCmd::Show
+            }))
+        ));
+        let c = Cli::try_parse_from([
+            "rsbsky",
+            "config",
+            "set",
+            "--handle",
+            "me.test",
+            "--pds",
+            "https://pds.example",
+            "--theme",
+            "dracula",
+            "--fancy",
+            "true",
+            "--motion",
+            "false",
+            "--password-stdin",
+            "--unset",
+            "browser",
+        ])
+        .unwrap();
+        let Some(Cmd::Config(ConfigArgs {
+            command: ConfigCmd::Set(set),
+        })) = c.command
+        else {
+            panic!("expected config set");
+        };
+        assert_eq!(set.handle.as_deref(), Some("me.test"));
+        assert_eq!(set.pds.as_deref(), Some("https://pds.example"));
+        assert_eq!(set.theme.as_deref(), Some("dracula"));
+        assert_eq!(set.fancy, Some(true));
+        assert_eq!(set.motion, Some(false));
+        assert!(set.password_stdin && !set.password);
+        assert_eq!(set.unset, ["browser"]);
+
+        assert!(
+            Cli::try_parse_from(["rsbsky", "config", "set", "--password", "--password-stdin"])
+                .is_err()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["rsbsky", "config", "clear", "--password-only"])
+                .unwrap()
+                .command,
+            Some(Cmd::Config(ConfigArgs {
+                command: ConfigCmd::Clear(ConfigClearArgs {
+                    password_only: true
+                })
+            }))
+        ));
     }
 }

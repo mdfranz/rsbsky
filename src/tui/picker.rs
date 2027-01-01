@@ -59,7 +59,8 @@ pub fn post_links(it: &FeedItem) -> Vec<PickLink> {
 }
 
 /// How to open `url`: `$BROWSER` when set (the first of its colon-separated commands;
-/// `%s` marks where the URL goes), otherwise `open` on macOS and `xdg-open` elsewhere.
+/// `%s` marks where the URL goes), otherwise `open` on macOS,
+/// `rundll32 url.dll,FileProtocolHandler` on Windows, and `xdg-open` elsewhere.
 pub fn browser_command(browser: &str, url: &str) -> Command {
     for b in browser.split(':') {
         let mut fields = b.split_whitespace();
@@ -79,20 +80,37 @@ pub fn browser_command(browser: &str, url: &str) -> Command {
         c.args(args);
         return c;
     }
-    let mut c = Command::new(if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    });
-    c.arg(url);
-    c
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler").arg(url);
+        c
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    }
 }
 
-/// Opens `url` without waiting for the browser. The launcher's stdio is detached so it
+/// Opens `url` without waiting for the browser, preferring `$BROWSER` over
+/// `fallback_browser` and the platform default. The launcher's stdio is detached so it
 /// cannot scribble over the TUI, and it is reaped on a background thread.
-pub fn open_url(url: &str) -> std::io::Result<()> {
-    let browser = std::env::var("BROWSER").unwrap_or_default();
-    let mut cmd = browser_command(&browser, url);
+pub fn open_url_with(url: &str, fallback_browser: Option<&str>) -> std::io::Result<()> {
+    let env_browser = std::env::var("BROWSER").unwrap_or_default();
+    let browser = if env_browser.trim().is_empty() {
+        fallback_browser.unwrap_or("")
+    } else {
+        env_browser.as_str()
+    };
+    let mut cmd = browser_command(browser, url);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -101,6 +119,12 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// Opens `url` without waiting for the browser. The launcher's stdio is detached so it
+/// cannot scribble over the TUI, and it is reaped on a background thread.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    open_url_with(url, None)
 }
 
 #[cfg(test)]
@@ -191,7 +215,15 @@ mod tests {
             ["first-real", "http://u"]
         );
         let default = argv(&browser_command("", "http://u"));
-        assert_eq!(default[1], "http://u");
-        assert!(default[0] == "xdg-open" || default[0] == "open");
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            default,
+            ["rundll32", "url.dll,FileProtocolHandler", "http://u"]
+        );
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(default[1], "http://u");
+            assert!(default[0] == "xdg-open" || default[0] == "open");
+        }
     }
 }

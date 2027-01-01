@@ -48,7 +48,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 | `commands` | The headless subcommands: `log`, `list`, `baseline`, `show`, `posts --list/--json`, `post / delete-post / like / unlike`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
 | `app` | `App` (client + state + audit): `is_new`, `feed_candidates`, `followers`, and `create_for` / `delete_for` / `viewer_uri` mapping a decision to a block or follow record |
 | `bsky` | `Client` (XRPC), and the data model: `Profile`, `Post`, `FeedItem`, `Repost` in `profile.rs`, `post.rs`, `feed.rs`; record writes in `records.rs` |
-| `store` | `State` (`state.json`, file-locked atomic writes via `<state_path>.lock`, reload-before-mutate, `put_missing`, rollback) and `Audit` (`audit.jsonl` writer and reader), plus the default file locations |
+| `store` | `State` (`state.json`, file-locked atomic writes via `<state_path>.lock`, reload-before-mutate, `put_missing`, rollback), `Audit` (`audit.jsonl` writer and reader), `Config` (`config.json`), `credentials` (Windows Credential Manager via `advapi32.dll`), and the default file locations |
 | `tui` | `feed.rs` (the pure multi-tab state machine for `feed`, `review`, and `posts` modes), `compose.rs` (compose/reply/share/like/delete state machine and API runners), `render.rs` (list, two-panel detail, compose view, and `posts` single-tab layout), `detail.rs` (two-panel profile/post/candidate lines & wrap cache), `actions.rs` (decisions & profile invalidation), `picker.rs` (link picker, browser launch), `links.rs` (OSC 8), `runtime.rs` (event loop, shared startup page-1 fetch, bracketed paste, terminal guard), `theme.rs` |
 | `termtext` | Making untrusted text safe for a terminal: sanitizing, URL detection, link-preserving wrapping, width truncation, `human_age` |
 
@@ -58,7 +58,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 
 `real_main` parses with clap, then `run` dispatches in a fixed order that mirrors the Go tool:
 
-1. `log` and `themes` run immediately and **need no login**.
+1. `log`, `themes`, and `config` run immediately and **need no login**.
 2. For `feed`, `posts` and `review` the theme is validated *before* credentials are read, so an unknown `--theme` or `BSKYBAN_THEME` exits 2 without a password or the network. Printed lists (`feed --list`, `posts --list/--json`) deliberately ignore `BSKYBAN_THEME`.
 3. `BSKY_HANDLE` / `BSKY_APP_PASSWORD` are read, the state and audit paths resolved, `state.json` loaded, and `Client::login` creates a session.
 4. The command runs: `feed --list` and `posts --list/--json` print, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, `posts` starts the single-tab own-posts TUI, and the rest (`log`, `list`, `baseline`, `show`, `block/unblock/follow/unfollow/keep`, `post/delete-post/like/unlike`) go through `commands::Ctx`. No temporary command stubs remain.

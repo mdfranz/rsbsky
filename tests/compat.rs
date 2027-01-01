@@ -11,6 +11,7 @@ async fn run_cli(pds_url: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Ou
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("state.json");
     let audit_path = dir.path().join("audit.jsonl");
+    let config_path = dir.path().join("config.json");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsbsky"));
     cmd.args(args)
         .stdin(Stdio::null())
@@ -22,7 +23,8 @@ async fn run_cli(pds_url: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Ou
         .env("BSKY_APP_PASSWORD", "pw")
         .env("BSKY_PDS", pds_url)
         .env("BSKYBAN_STATE", &state_path)
-        .env("BSKYBAN_AUDIT", &audit_path);
+        .env("BSKYBAN_AUDIT", &audit_path)
+        .env("BSKYBAN_CONFIG", &config_path);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -48,7 +50,11 @@ async fn mock_login(server: &MockServer, expected: u64) {
 
 #[test]
 fn matches_go_baseline() {
-    if Command::new("python3").arg("--version").output().is_err() {
+    if !Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         eprintln!("python3 not found; skipping compatibility matrix");
         return;
     }
@@ -229,6 +235,7 @@ async fn run_cli_stdin(
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("state.json");
     let audit_path = dir.path().join("audit.jsonl");
+    let config_path = dir.path().join("config.json");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsbsky"));
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -240,7 +247,8 @@ async fn run_cli_stdin(
         .env("BSKY_APP_PASSWORD", "pw")
         .env("BSKY_PDS", pds_url)
         .env("BSKYBAN_STATE", &state_path)
-        .env("BSKYBAN_AUDIT", &audit_path);
+        .env("BSKYBAN_AUDIT", &audit_path)
+        .env("BSKYBAN_CONFIG", &config_path);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -674,4 +682,156 @@ async fn posts_list_follows_cursor_past_repost_only_first_page() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["rkey"], "rk_after_repost");
     assert_eq!(rows[0]["text"], "after repost");
+}
+
+#[tokio::test]
+async fn config_command_and_precedence_work_end_to_end() {
+    use std::io::Write;
+
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let state_path = dir.path().join("state.json");
+    let audit_path = dir.path().join("audit.jsonl");
+    let handle = format!("cfg-test-{}.test", std::process::id());
+
+    struct Cleanup {
+        cfg_path: std::path::PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_rsbsky"))
+                .args(["config", "clear"])
+                .env("BSKYBAN_CONFIG", &self.cfg_path)
+                .output();
+        }
+    }
+    let _cleanup = Cleanup {
+        cfg_path: cfg_path.clone(),
+    };
+
+    let run_cfg = |args: &[&str], stdin_data: &str, extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsbsky"));
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("BSKY_HANDLE")
+            .env_remove("BSKY_APP_PASSWORD")
+            .env_remove("BSKY_PDS")
+            .env_remove("BSKYBAN_THEME")
+            .env_remove("BSKYBAN_FANCY")
+            .env_remove("BSKYBAN_MOTION")
+            .env("BSKYBAN_CONFIG", &cfg_path)
+            .env("BSKYBAN_STATE", &state_path)
+            .env("BSKYBAN_AUDIT", &audit_path);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn rsbsky");
+        if !stdin_data.is_empty()
+            && let Some(mut sin) = child.stdin.take()
+        {
+            let _ = sin.write_all(stdin_data.as_bytes());
+        }
+        child.wait_with_output().expect("wait rsbsky")
+    };
+
+    let out = run_cfg(&["config", "path"], "", &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        cfg_path.display().to_string()
+    );
+
+    let out = run_cfg(
+        &[
+            "config",
+            "set",
+            "--handle",
+            &handle,
+            "--pds",
+            &server.uri(),
+            "--theme",
+            "dracula",
+            "--fancy",
+            "true",
+            "--motion",
+            "false",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cfg_path.is_file());
+
+    // Env overrides config theme before login.
+    let out = run_cfg(&["feed"], "", &[("BSKYBAN_THEME", "nope")]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown theme"));
+
+    #[cfg(windows)]
+    {
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.server.createSession"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accessJwt": "TOKEN",
+                "did": "did:cfg",
+                "handle": handle
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "feed": [{
+                    "post": {
+                        "uri": "at://did:cfg/app.bsky.feed.post/p1",
+                        "cid": "c1",
+                        "author": {"did": "did:cfg", "handle": handle},
+                        "record": {"text": "via cred mgr", "createdAt": "2026-01-01T00:00:00Z"}
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let out = run_cfg(&["config", "set", "--password-stdin"], "test-pw\n", &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run_cfg(&["config", "show"], "", &[]);
+        assert_eq!(out.status.code(), Some(0));
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert!(shown.contains(&handle), "{shown}");
+        assert!(shown.contains("dracula"), "{shown}");
+        assert!(
+            shown.contains("stored (Windows Credential Manager)"),
+            "{shown}"
+        );
+        assert!(!shown.contains("test-pw"), "password must never be printed");
+
+        let out = run_cfg(&["posts", "--json", "-n", "1"], "", &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("via cred mgr"));
+    }
+
+    let out = run_cfg(&["config", "clear"], "", &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!cfg_path.exists());
 }

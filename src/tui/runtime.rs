@@ -29,7 +29,7 @@ use super::compose::{run_delete_post, run_like, run_post, run_repost};
 use super::feed::RECENT_POSTS;
 use super::feed::{ANIM_TICK, CHECK_PAGES, CheckOutcome, Effect, FeedApp, Msg, Now, PAGE_SIZE};
 use super::links::{LinkMode, LinkPass};
-use super::picker::open_url;
+use super::picker::open_url_with;
 use super::render::render;
 use crate::app::{feed_candidates_from_client, is_new_entry};
 use crate::bsky::{Client, FeedItem};
@@ -189,12 +189,69 @@ async fn load_first_page(cell: &OnceCell<FirstPage>, c: &Client) -> Result<First
         .cloned()
 }
 
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sighup: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+impl ShutdownSignals {
+    fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                sigterm: signal(SignalKind::terminate())?,
+                sighup: signal(SignalKind::hangup())?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                ctrl_close: tokio::signal::windows::ctrl_close()?,
+                ctrl_shutdown: tokio::signal::windows::ctrl_shutdown()?,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigterm.recv() => {}
+                _ = self.sighup.recv() => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                _ = self.ctrl_close.recv() => {}
+                _ = self.ctrl_shutdown.recv() => {}
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Runs the feed or review UI until the user quits.
 pub async fn run(
     mut app: FeedApp,
     client: Client,
     audit: Audit,
     loader: CandidateLoader,
+    browser: Option<String>,
 ) -> io::Result<()> {
     app.commit = env!("RSBSKY_COMMIT");
     let client = Arc::new(client);
@@ -219,8 +276,7 @@ pub async fn run(
     });
     let mut spin = tokio::time::interval(Duration::from_millis(100));
     let mut anim_at: Option<Instant> = None;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut shutdown = ShutdownSignals::new()?;
     let mut links = LinkPass::new(LinkMode::detect());
 
     let mut pending = app.start();
@@ -287,7 +343,7 @@ pub async fn run(
                     // launching is non-blocking; stop at the first failure like Go does
                     let result = urls
                         .iter()
-                        .try_for_each(|u| open_url(u))
+                        .try_for_each(|u| open_url_with(u, browser.as_deref()))
                         .map_err(|e| e.to_string());
                     pending.extend(app.on_msg(
                         Msg::OpenDone {
@@ -585,8 +641,7 @@ pub async fn run(
             _ = spin.tick(), if app.needs_spin() => vec![Msg::SpinTick],
             _ = anim_sleep => { anim_at = None; vec![Msg::AnimTick] },
             _ = status_sleep => vec![Msg::StatusTick],
-            _ = sigterm.recv() => { quit = true; Vec::new() },
-            _ = sighup.recv() => { quit = true; Vec::new() },
+            _ = shutdown.recv() => { quit = true; Vec::new() },
         };
         for m in msgs {
             pending.extend(app.on_msg(m, Now::current()));

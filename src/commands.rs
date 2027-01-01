@@ -75,10 +75,15 @@ fn parse_since(s: &str) -> Result<Duration, String> {
 }
 
 /// `rsbsky log`: shows the audit log. Needs no login.
-pub fn run_log(args: &LogArgs, out: &mut dyn Write) -> Result<(), CliError> {
+pub fn run_log(
+    args: &LogArgs,
+    audit_override: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let path = match std::env::var("BSKYBAN_AUDIT")
         .ok()
         .filter(|p| !p.is_empty())
+        .or_else(|| audit_override.filter(|p| !p.is_empty()).map(String::from))
     {
         Some(p) => PathBuf::from(p),
         None => store::default_audit_path().map_err(CliError::Failure)?,
