@@ -2,6 +2,10 @@
 //! terminal queries, clean shutdown (fast, default), and the full tmux suite covering
 //! terminal restoration after quit / Ctrl+C / SIGTERM / panic / slow HTTP, resize, NO_COLOR,
 //! background refresh and audit round-trips (slow: `cargo test -- --ignored`).
+//!
+//! `scripts/tui_check.py` uses Unix PTY/termios/tmux APIs.
+
+#![cfg(unix)]
 
 use std::process::Command;
 

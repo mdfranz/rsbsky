@@ -4,6 +4,9 @@
 //! via `advapi32.dll` (`CredWriteW` / `CredReadW` / `CredDeleteW`) with zero extra crates.
 //! On other platforms, passwords come from `BSKY_APP_PASSWORD`.
 
+/// Default Bluesky PDS URL when neither `BSKY_PDS` nor `config.json` specifies one.
+pub const DEFAULT_PDS: &str = "https://bsky.social";
+
 /// Whether this platform has a built-in OS credential store backend wired up.
 pub fn is_supported() -> bool {
     cfg!(windows)
@@ -23,41 +26,123 @@ pub fn normalize_handle(handle: &str) -> String {
     handle.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 
-/// Credential Manager target name for `handle`.
-pub fn target_name(handle: &str) -> String {
-    format!("rsbsky:{}", normalize_handle(handle))
+/// Canonicalizes a PDS URL to its `<scheme>://<host>[:<port>]` origin so stored credentials
+/// stay bound to the exact server they were saved for.
+pub fn normalize_pds_origin(pds: &str) -> Result<String, String> {
+    let raw = pds.trim();
+    let raw = if raw.is_empty() { DEFAULT_PDS } else { raw };
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid PDS URL {raw:?}: contains whitespace or control characters"
+        ));
+    }
+    let Some((scheme_raw, rest)) = raw.split_once("://") else {
+        return Err(format!(
+            "invalid PDS URL {raw:?}: expected http:// or https://"
+        ));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "invalid PDS URL {raw:?}: unsupported scheme {scheme_raw:?}"
+        ));
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(format!("invalid PDS URL {raw:?}: missing host"));
+    }
+    if authority.contains('@') {
+        return Err(format!("invalid PDS URL {raw:?}: userinfo is not allowed"));
+    }
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some(end_bracket) = after_bracket.find(']') else {
+            return Err(format!("invalid PDS URL {raw:?}: unterminated IPv6 host"));
+        };
+        let ipv6_host = &after_bracket[..end_bracket];
+        if ipv6_host.is_empty() {
+            return Err(format!("invalid PDS URL {raw:?}: missing host"));
+        }
+        let trailing = &after_bracket[end_bracket + 1..];
+        let port = if trailing.is_empty() {
+            None
+        } else if let Some(port_str) = trailing.strip_prefix(':') {
+            Some(parse_port(raw, port_str)?)
+        } else {
+            return Err(format!("invalid PDS URL {raw:?}: invalid authority"));
+        };
+        (format!("[{}]", ipv6_host.to_ascii_lowercase()), port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!(
+                "invalid PDS URL {raw:?}: IPv6 host must be bracketed"
+            ));
+        }
+        if h.is_empty() {
+            return Err(format!("invalid PDS URL {raw:?}: missing host"));
+        }
+        (h.to_ascii_lowercase(), Some(parse_port(raw, port_str)?))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    let default_port = if scheme == "http" { 80 } else { 443 };
+    match port_opt {
+        Some(p) if p != default_port => Ok(format!("{scheme}://{host}:{p}")),
+        _ => Ok(format!("{scheme}://{host}")),
+    }
 }
 
-/// Reads the stored app password for `handle`, or `Ok(None)` when absent.
-pub fn get_password(handle: &str) -> Result<Option<String>, String> {
+fn parse_port(raw: &str, s: &str) -> Result<u16, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid PDS URL {raw:?}: invalid port {s:?}"));
+    }
+    let port: u16 = s
+        .parse()
+        .map_err(|_| format!("invalid PDS URL {raw:?}: invalid port {s:?}"))?;
+    if port == 0 {
+        return Err(format!("invalid PDS URL {raw:?}: port must be non-zero"));
+    }
+    Ok(port)
+}
+
+/// Credential Manager target name for `handle` bound to the canonical origin of `pds`.
+pub fn target_name(handle: &str, pds: &str) -> Result<String, String> {
+    let normalized = normalize_handle(handle);
+    if normalized.is_empty() {
+        return Err("handle must not be empty".into());
+    }
+    let origin = normalize_pds_origin(pds)?;
+    Ok(format!("rsbsky:{normalized}:{origin}"))
+}
+
+/// Reads the stored app password for `handle` and `pds`, or `Ok(None)` when absent.
+pub fn get_password(handle: &str, pds: &str) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
-        let normalized = normalize_handle(handle);
-        if normalized.is_empty() {
+        if normalize_handle(handle).is_empty() {
             return Ok(None);
         }
-        imp::read_target(&format!("rsbsky:{normalized}"))
+        let target = target_name(handle, pds)?;
+        imp::read_target(&target)
     }
     #[cfg(not(windows))]
     {
-        let _ = handle;
+        let _ = (handle, pds);
         Ok(None)
     }
 }
 
-/// Stores `password` for `handle` in the OS credential store.
-pub fn set_password(handle: &str, password: &str) -> Result<(), String> {
+/// Stores `password` for `handle` bound to `pds` in the OS credential store.
+pub fn set_password(handle: &str, pds: &str, password: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         let normalized = normalize_handle(handle);
-        if normalized.is_empty() {
-            return Err("handle must not be empty".into());
-        }
-        imp::write_target(&format!("rsbsky:{normalized}"), &normalized, password)
+        let target = target_name(&normalized, pds)?;
+        imp::write_target(&target, &normalized, password)
     }
     #[cfg(not(windows))]
     {
-        let _ = (handle, password);
+        let _ = (handle, pds, password);
         Err(
             "storing passwords in the OS credential store is currently supported on Windows; \
              set BSKY_APP_PASSWORD in your environment"
@@ -66,19 +151,19 @@ pub fn set_password(handle: &str, password: &str) -> Result<(), String> {
     }
 }
 
-/// Deletes the stored app password for `handle`. Returns `Ok(true)` if an entry was removed.
-pub fn delete_password(handle: &str) -> Result<bool, String> {
+/// Deletes the stored app password for `handle` and `pds`. Returns `Ok(true)` if an entry was removed.
+pub fn delete_password(handle: &str, pds: &str) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        let normalized = normalize_handle(handle);
-        if normalized.is_empty() {
+        if normalize_handle(handle).is_empty() {
             return Ok(false);
         }
-        imp::delete_target(&format!("rsbsky:{normalized}"))
+        let target = target_name(handle, pds)?;
+        imp::delete_target(&target)
     }
     #[cfg(not(windows))]
     {
-        let _ = handle;
+        let _ = (handle, pds);
         Ok(false)
     }
 }
@@ -262,15 +347,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn target_name_normalizes_handle() {
+    fn target_name_normalizes_handle_and_pds_origin() {
         assert_eq!(
             normalize_handle("  @Alice.BSKY.Social "),
             "alice.bsky.social"
         );
+        assert_eq!(normalize_pds_origin("").unwrap(), "https://bsky.social");
         assert_eq!(
-            target_name(" @Alice.BSKY.Social "),
-            "rsbsky:alice.bsky.social"
+            normalize_pds_origin("HTTPS://BSKY.SOCIAL:443/some/path?x=1").unwrap(),
+            "https://bsky.social"
         );
+        assert_eq!(
+            normalize_pds_origin("HTTP://127.0.0.1:80/").unwrap(),
+            "http://127.0.0.1"
+        );
+        assert_eq!(
+            normalize_pds_origin("http://127.0.0.1:54321/").unwrap(),
+            "http://127.0.0.1:54321"
+        );
+        assert_eq!(
+            normalize_pds_origin("https://[::1]:8443/x").unwrap(),
+            "https://[::1]:8443"
+        );
+        assert_eq!(
+            normalize_pds_origin("https://[::1]:443").unwrap(),
+            "https://[::1]"
+        );
+        assert!(normalize_pds_origin("ftp://bsky.social").is_err());
+        assert!(normalize_pds_origin("https://user:pass@bsky.social").is_err());
+        assert!(normalize_pds_origin("https://bsky.social:0").is_err());
+        assert!(normalize_pds_origin("https://bsky.social:abc").is_err());
+        assert!(normalize_pds_origin("https://").is_err());
+        assert!(normalize_pds_origin("bsky.social").is_err());
+
+        assert_eq!(
+            target_name(" @Alice.BSKY.Social ", "HTTPS://PDS.Example:443/api").unwrap(),
+            "rsbsky:alice.bsky.social:https://pds.example"
+        );
+        assert_eq!(
+            target_name("alice.test", "http://127.0.0.1:12345").unwrap(),
+            "rsbsky:alice.test:http://127.0.0.1:12345"
+        );
+        assert!(target_name("  @  ", "https://bsky.social").is_err());
     }
 
     #[cfg(windows)]

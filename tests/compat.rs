@@ -48,6 +48,8 @@ async fn mock_login(server: &MockServer, expected: u64) {
         .await;
 }
 
+// `scripts/compat.py` checks POSIX file modes and Unix PTYs.
+#[cfg(unix)]
 #[test]
 fn matches_go_baseline() {
     if !Command::new("python3")
@@ -829,9 +831,119 @@ async fn config_command_and_precedence_work_end_to_end() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("via cred mgr"));
+
+        // Overriding BSKY_PDS to a different server must NOT send the saved credential there.
+        let other_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.server.createSession"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(0)
+            .mount(&other_server)
+            .await;
+        let out = run_cfg(
+            &["posts", "--json", "-n", "1"],
+            "",
+            &[("BSKY_PDS", &other_server.uri())],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("BSKY_HANDLE and BSKY_APP_PASSWORD must be set")
+        );
+        assert!(other_server.received_requests().await.unwrap().is_empty());
     }
 
     let out = run_cfg(&["config", "clear"], "", &[]);
     assert_eq!(out.status.code(), Some(0));
     assert!(!cfg_path.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn config_set_validation_and_save_failure_do_not_mutate_credentials() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let cfg_dir = dir.path().join("config-is-a-dir");
+    std::fs::create_dir(&cfg_dir).unwrap();
+    let handle = format!("cfg-validate-{}.test", std::process::id());
+    let pds = "https://pds.validation.example";
+
+    struct Cleanup {
+        handle: String,
+        pds: String,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = rsbsky::store::credentials::delete_password(&self.handle, &self.pds);
+        }
+    }
+    let _cleanup = Cleanup {
+        handle: handle.clone(),
+        pds: pds.to_string(),
+    };
+    let _ = rsbsky::store::credentials::delete_password(&handle, pds);
+
+    let run_set = |cfg: &std::path::Path, args: &[&str], stdin_data: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsbsky"));
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("BSKYBAN_CONFIG", cfg);
+        let mut child = cmd.spawn().expect("spawn rsbsky");
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(stdin_data.as_bytes());
+        }
+        child.wait_with_output().expect("wait rsbsky")
+    };
+
+    // Invalid theme alongside --password-stdin must fail before touching Credential Manager.
+    let out = run_set(
+        &cfg_path,
+        &[
+            "config",
+            "set",
+            "--handle",
+            &handle,
+            "--pds",
+            pds,
+            "--theme",
+            "nope",
+            "--password-stdin",
+        ],
+        "should-not-save\n",
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        rsbsky::store::credentials::get_password(&handle, pds).unwrap(),
+        None
+    );
+    assert!(!cfg_path.exists());
+
+    // Save failure (config path is an existing directory) must not touch Credential Manager.
+    let out = run_set(
+        &cfg_dir,
+        &[
+            "config",
+            "set",
+            "--handle",
+            &handle,
+            "--pds",
+            pds,
+            "--password-stdin",
+        ],
+        "should-not-save\n",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        rsbsky::store::credentials::get_password(&handle, pds).unwrap(),
+        None
+    );
 }

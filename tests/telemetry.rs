@@ -1,6 +1,10 @@
 //! Logfire telemetry against a fake OTLP collector (scripts/telemetry_check.py): inert without
 //! a token, exports spans with one, never leaks credentials or identities, never changes a
 //! command's output, and never hangs or draws on the TUI when the collector is unreachable.
+//!
+//! `scripts/telemetry_check.py` uses Unix PTY/session APIs.
+
+#![cfg(unix)]
 
 use std::process::Command;
 

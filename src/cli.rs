@@ -537,6 +537,28 @@ fn read_password_from_stdin() -> Result<String, CliError> {
     Ok(line.trim().to_string())
 }
 
+fn config_pds(cfg: &Config) -> &str {
+    cfg.pds
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(credentials::DEFAULT_PDS)
+}
+
+fn effective_pds(cfg: &Config) -> String {
+    match env("BSKY_PDS") {
+        p if !p.is_empty() => p,
+        _ => config_pds(cfg).to_string(),
+    }
+}
+
+fn restore_config(path: &std::path::Path, prev_cfg: &Config, existed_before: bool) {
+    let _ = if existed_before {
+        prev_cfg.save(path)
+    } else {
+        Config::remove(path).map(|_| ())
+    };
+}
+
 fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
     match &args.command {
         ConfigCmd::Path => {
@@ -547,6 +569,7 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
         ConfigCmd::Show => {
             let path = config_path().map_err(CliError::Failure)?;
             let cfg = Config::load(&path).map_err(CliError::Failure)?;
+            let cfg_pds = config_pds(&cfg);
             fn show(v: Option<&str>) -> &str {
                 v.unwrap_or("(not set)")
             }
@@ -556,7 +579,7 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                 None => "(not set)",
             };
             let pw_status = match cfg.handle.as_deref() {
-                Some(h) if !h.is_empty() => match credentials::get_password(h) {
+                Some(h) if !h.is_empty() => match credentials::get_password(h, cfg_pds) {
                     Ok(Some(_)) => format!("stored ({})", credentials::backend_name()),
                     Ok(None) => "not stored".into(),
                     Err(e) => format!("error ({})", sanitize(&e)),
@@ -583,8 +606,11 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
         }
         ConfigCmd::Set(set) => {
             let path = config_path().map_err(CliError::Failure)?;
-            let mut cfg = Config::load(&path).map_err(CliError::Failure)?;
-            let prev_handle = cfg.handle.clone();
+            let existed_before = path.exists();
+            let prev_cfg = Config::load(&path).map_err(CliError::Failure)?;
+            let prev_handle = prev_cfg.handle.clone();
+            let prev_pds = config_pds(&prev_cfg).to_string();
+            let mut cfg = prev_cfg.clone();
 
             if !set.has_any() {
                 if !std::io::stdin().is_terminal() {
@@ -606,19 +632,20 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                 if cfg.handle.as_deref().unwrap_or("").is_empty() {
                     return Err(CliError::Usage("handle must not be empty".into()));
                 }
-                if credentials::is_supported() {
+                let pending_pw = if credentials::is_supported() {
                     let pw = prompt_password("App password (leave blank to keep unchanged): ")?;
-                    if !pw.is_empty() {
-                        credentials::set_password(cfg.handle.as_deref().unwrap(), &pw)
-                            .map_err(CliError::Failure)?;
-                        writeln!(out, "saved password in {}", credentials::backend_name())
-                            .map_err(|e| CliError::Failure(e.to_string()))?;
-                    }
-                }
-                let current_pds = cfg.pds.as_deref().unwrap_or("https://bsky.social");
+                    (!pw.is_empty()).then_some(pw)
+                } else {
+                    None
+                };
+                let current_pds = config_pds(&cfg);
                 let entered_pds = prompt_line(&format!("PDS URL [{current_pds}]: "))?;
                 if !entered_pds.trim().is_empty() {
-                    cfg.pds = Some(entered_pds.trim().to_string());
+                    let trimmed = entered_pds.trim();
+                    credentials::normalize_pds_origin(trimmed).map_err(CliError::Usage)?;
+                    cfg.pds = Some(trimmed.to_string());
+                } else if let Some(existing_pds) = cfg.pds.as_deref() {
+                    credentials::normalize_pds_origin(existing_pds).map_err(CliError::Usage)?;
                 }
                 let current_theme = cfg.theme.as_deref().unwrap_or("auto");
                 let entered_theme = prompt_line(&format!("Theme [{current_theme}]: "))?;
@@ -628,8 +655,23 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                         theme::by_name(t).map_err(|e| CliError::Usage(e.to_string()))?;
                     cfg.theme = Some(canonical.to_string());
                 }
+
+                // Persist config.json before mutating Credential Manager, and roll back if the
+                // credential write fails so config and stored secrets stay consistent.
                 cfg.save(&path)
                     .map_err(|e| CliError::Failure(e.to_string()))?;
+                if let Some(pw) = pending_pw {
+                    if let Err(e) = credentials::set_password(
+                        cfg.handle.as_deref().unwrap(),
+                        config_pds(&cfg),
+                        &pw,
+                    ) {
+                        restore_config(&path, &prev_cfg, existed_before);
+                        return Err(CliError::Failure(e));
+                    }
+                    writeln!(out, "saved password in {}", credentials::backend_name())
+                        .map_err(|e| CliError::Failure(e.to_string()))?;
+                }
                 writeln!(out, "saved {}", path.display())
                     .map_err(|e| CliError::Failure(e.to_string()))?;
                 return Ok(());
@@ -663,7 +705,9 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                 cfg.handle = Some(norm);
             }
             if let Some(p) = &set.pds {
-                cfg.pds = Some(p.trim().to_string());
+                let trimmed = p.trim();
+                credentials::normalize_pds_origin(trimmed).map_err(CliError::Usage)?;
+                cfg.pds = Some(trimmed.to_string());
             }
             if let Some(t) = &set.theme {
                 let canonical =
@@ -686,21 +730,14 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                 cfg.browser = Some(v.clone());
             }
 
-            if unset_password {
-                if let Some(h) = prev_handle.as_deref().or(cfg.handle.as_deref()) {
-                    credentials::delete_password(h).map_err(CliError::Failure)?;
-                }
-                writeln!(out, "removed stored password")
-                    .map_err(|e| CliError::Failure(e.to_string()))?;
-            }
-
-            if set.password || set.password_stdin {
+            let pending_pw = if set.password || set.password_stdin {
                 let handle = cfg.handle.as_deref().unwrap_or("");
                 if handle.is_empty() {
                     return Err(CliError::Usage(
                         "set --handle first (or pass --handle alongside --password)".into(),
                     ));
                 }
+                credentials::normalize_pds_origin(config_pds(&cfg)).map_err(CliError::Usage)?;
                 let pw = if set.password {
                     if !std::io::stdin().is_terminal() {
                         return Err(CliError::Usage(
@@ -715,13 +752,38 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                 if pw.is_empty() {
                     return Err(CliError::Usage("password must not be empty".into()));
                 }
-                credentials::set_password(handle, &pw).map_err(CliError::Failure)?;
+                Some(pw)
+            } else {
+                None
+            };
+
+            // Save config.json before modifying Credential Manager so validation or save errors
+            // never leave behind a changed or orphaned credential.
+            cfg.save(&path)
+                .map_err(|e| CliError::Failure(e.to_string()))?;
+
+            if unset_password {
+                if let Some(h) = prev_handle.as_deref().or(cfg.handle.as_deref())
+                    && let Err(e) = credentials::delete_password(h, &prev_pds)
+                {
+                    restore_config(&path, &prev_cfg, existed_before);
+                    return Err(CliError::Failure(e));
+                }
+                writeln!(out, "removed stored password")
+                    .map_err(|e| CliError::Failure(e.to_string()))?;
+            }
+
+            if let Some(pw) = pending_pw {
+                if let Err(e) =
+                    credentials::set_password(cfg.handle.as_deref().unwrap(), config_pds(&cfg), &pw)
+                {
+                    restore_config(&path, &prev_cfg, existed_before);
+                    return Err(CliError::Failure(e));
+                }
                 writeln!(out, "saved password in {}", credentials::backend_name())
                     .map_err(|e| CliError::Failure(e.to_string()))?;
             }
 
-            cfg.save(&path)
-                .map_err(|e| CliError::Failure(e.to_string()))?;
             writeln!(out, "saved {}", path.display())
                 .map_err(|e| CliError::Failure(e.to_string()))?;
             Ok(())
@@ -729,9 +791,10 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
         ConfigCmd::Clear(clear) => {
             let path = config_path().map_err(CliError::Failure)?;
             let cfg = Config::load(&path).unwrap_or_default();
+            let cfg_pds = config_pds(&cfg);
             let removed_pw = match cfg.handle.as_deref() {
                 Some(h) if !h.is_empty() => {
-                    credentials::delete_password(h).map_err(CliError::Failure)?
+                    credentials::delete_password(h, cfg_pds).map_err(CliError::Failure)?
                 }
                 _ => false,
             };
@@ -804,13 +867,14 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
         _ => {}
     }
 
+    let pds = effective_pds(&cfg);
     let handle = match env("BSKY_HANDLE") {
         h if !h.is_empty() => h,
         _ => cfg.handle.clone().unwrap_or_default(),
     };
     let password = match env("BSKY_APP_PASSWORD") {
         p if !p.is_empty() => p,
-        _ if !handle.is_empty() => credentials::get_password(&handle)
+        _ if !handle.is_empty() => credentials::get_password(&handle, &pds)
             .map_err(CliError::Failure)?
             .unwrap_or_default(),
         _ => String::new(),
@@ -820,14 +884,6 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             "BSKY_HANDLE and BSKY_APP_PASSWORD must be set".into(),
         ));
     }
-    let pds = match env("BSKY_PDS") {
-        p if !p.is_empty() => p,
-        _ => cfg
-            .pds
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://bsky.social".to_string()),
-    };
     let state_path = match env("BSKYBAN_STATE") {
         p if !p.is_empty() => PathBuf::from(p),
         _ => match cfg.state.as_deref().filter(|s| !s.is_empty()) {
