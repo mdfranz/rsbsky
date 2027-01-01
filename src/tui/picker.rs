@@ -59,6 +59,7 @@ pub fn post_links(it: &FeedItem) -> Vec<PickLink> {
 }
 
 /// Splits a command line string into whitespace-separated tokens, respecting double quotes.
+#[cfg(any(target_os = "windows", test))]
 fn split_windows_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -88,6 +89,7 @@ fn split_windows_args(s: &str) -> Vec<String> {
     out
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn find_windows_exe_boundary(entry: &str) -> Option<usize> {
     let lower = entry.to_ascii_lowercase();
     let mut best: Option<usize> = None;
@@ -109,6 +111,7 @@ fn find_windows_exe_boundary(entry: &str) -> Option<usize> {
     best
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_windows_drive_or_unc(s: &str) -> bool {
     let bytes = s.as_bytes();
     (bytes.len() >= 3
@@ -120,6 +123,7 @@ fn is_windows_drive_or_unc(s: &str) -> bool {
 
 /// Parses a Windows `$BROWSER` value (entries separated by `;` so drive letters like `C:\`
 /// are preserved). Handles quoted executables and unquoted paths containing spaces.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn parse_windows_browser(browser: &str) -> Option<(String, Vec<String>)> {
     for raw in browser.split(';') {
         let entry = raw.trim();
