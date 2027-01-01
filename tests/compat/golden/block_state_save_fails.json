@@ -1,16 +1,16 @@
 {
  "files": {
-  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"block\", \"did\": \"did:newbie\", \"handle\": \"newbie.test\", \"source\": \"cli\", \"record\": \"at://did:me/app.bsky.graph.block/new1\", \"ok\": false, \"error\": \"open {TMP}/state.json.tmp: is a directory\", \"snapshot\": {\"createdAt\": \"2025-10-01T02:05:23.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of newbie\"}}\n",
-  "state.json.tmp/x": "y"
+  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"block\", \"did\": \"did:newbie\", \"handle\": \"newbie.test\", \"source\": \"cli\", \"record\": \"at://did:me/app.bsky.graph.block/new1\", \"ok\": false, \"error\": \"open state lock: open {TMP}/state.json.lock: is a directory\", \"snapshot\": {\"createdAt\": \"2025-11-27T02:29:35.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of newbie\"}}\n",
+  "state.json.lock/x": "y"
  },
  "modes": {
   "audit.jsonl": "0o600",
   "home/": "0o755",
-  "state.json.tmp/": "0o755",
-  "state.json.tmp/x": "0o644"
+  "state.json.lock/": "0o755",
+  "state.json.lock/x": "0o644"
  },
  "status": 1,
- "stderr": "newbie: open {TMP}/state.json.tmp: is a directory\nerror: 1 of 1 failed\n",
+ "stderr": "newbie: open state lock: open {TMP}/state.json.lock: is a directory\nerror: 1 of 1 failed\n",
  "stdout": "block @newbie.test (did:newbie)\n",
  "trace": [
   {

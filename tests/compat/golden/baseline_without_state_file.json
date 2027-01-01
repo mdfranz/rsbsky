@@ -1,12 +1,14 @@
 {
  "files": {
   "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"baseline\", \"source\": \"cli\", \"detail\": \"5 followers marked as old\", \"ok\": true}\n",
-  "state.json": "{\"entries\": {\"did:d\": {\"handle\": \"d.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:e\": {\"handle\": \"e.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:f1\": {\"handle\": \"f1.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:f3\": {\"handle\": \"f3.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:f4\": {\"handle\": \"f4.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}}}"
+  "state.json": "{\"entries\": {\"did:d\": {\"handle\": \"d.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:e\": {\"handle\": \"e.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:f1\": {\"handle\": \"f1.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:f3\": {\"handle\": \"f3.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}, \"did:f4\": {\"handle\": \"f4.test\", \"decision\": \"skipped\", \"at\": \"<NOW>\"}}}",
+  "state.json.lock": ""
  },
  "modes": {
   "audit.jsonl": "0o600",
   "home/": "0o755",
-  "state.json": "0o600"
+  "state.json": "0o600",
+  "state.json.lock": "0o600"
  },
  "status": 0,
  "stderr": "",

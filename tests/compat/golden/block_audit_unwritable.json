@@ -1,16 +1,17 @@
 {
  "files": {
   "state.json": "{\"entries\": {\"did:newbie\": {\"handle\": \"newbie.test\", \"decision\": \"blocked\", \"at\": \"<NOW>\"}}}",
-  "state.json.tmp/audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"block\", \"did\": \"did:newbie\", \"handle\": \"newbie.test\", \"source\": \"cli\", \"record\": \"at://did:me/app.bsky.graph.block/new1\", \"ok\": true, \"snapshot\": {\"createdAt\": \"2025-10-01T02:05:23.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of newbie\"}}\n"
+  "state.json.lock": "",
+  "state.json.tmp": "a file, not a dir"
  },
  "modes": {
   "home/": "0o755",
-  "state.json": "0o644",
-  "state.json.tmp/": "0o700",
-  "state.json.tmp/audit.jsonl": "0o600"
+  "state.json": "0o600",
+  "state.json.lock": "0o600",
+  "state.json.tmp": "0o644"
  },
  "status": 0,
- "stderr": "",
+ "stderr": "warning: audit log: mkdir {TMP}/state.json.tmp: not a directory\n",
  "stdout": "block @newbie.test (did:newbie)\n",
  "trace": [
   {

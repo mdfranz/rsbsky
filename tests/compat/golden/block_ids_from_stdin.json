@@ -1,12 +1,14 @@
 {
  "files": {
-  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"block\", \"did\": \"did:newbie\", \"handle\": \"newbie.test\", \"source\": \"cli\", \"record\": \"at://did:me/app.bsky.graph.block/new1\", \"ok\": true, \"snapshot\": {\"createdAt\": \"2025-10-01T02:05:23.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of newbie\"}}\n{\"ts\": \"<NOW>\", \"action\": \"block\", \"did\": \"did:friend\", \"handle\": \"friend.test\", \"source\": \"cli\", \"record\": \"at://did:me/app.bsky.graph.block/new1\", \"ok\": true, \"snapshot\": {\"createdAt\": \"2025-10-01T02:05:23.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of friend\"}}\n",
-  "state.json": "{\"entries\": {\"did:friend\": {\"handle\": \"friend.test\", \"decision\": \"blocked\", \"at\": \"<NOW>\"}, \"did:newbie\": {\"handle\": \"newbie.test\", \"decision\": \"blocked\", \"at\": \"<NOW>\"}}}"
+  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"block\", \"did\": \"did:newbie\", \"handle\": \"newbie.test\", \"source\": \"cli\", \"record\": \"at://did:me/app.bsky.graph.block/new1\", \"ok\": true, \"snapshot\": {\"createdAt\": \"2025-11-27T02:29:35.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of newbie\"}}\n{\"ts\": \"<NOW>\", \"action\": \"block\", \"did\": \"did:friend\", \"handle\": \"friend.test\", \"source\": \"cli\", \"record\": \"at://did:me/app.bsky.graph.block/new1\", \"ok\": true, \"snapshot\": {\"createdAt\": \"2025-11-27T02:29:35.000Z\", \"posts\": 10, \"followers\": 20, \"following\": 30, \"avatar\": true, \"bio\": \"Bio of friend\"}}\n",
+  "state.json": "{\"entries\": {\"did:friend\": {\"handle\": \"friend.test\", \"decision\": \"blocked\", \"at\": \"<NOW>\"}, \"did:newbie\": {\"handle\": \"newbie.test\", \"decision\": \"blocked\", \"at\": \"<NOW>\"}}}",
+  "state.json.lock": ""
  },
  "modes": {
   "audit.jsonl": "0o600",
   "home/": "0o755",
-  "state.json": "0o600"
+  "state.json": "0o600",
+  "state.json.lock": "0o600"
  },
  "status": 0,
  "stderr": "",

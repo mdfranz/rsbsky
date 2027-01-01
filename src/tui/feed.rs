@@ -2432,11 +2432,12 @@ mod tests {
         State::load(a.state.path()).unwrap()
     }
 
-    /// Breaks saving: the atomic temp file path becomes a directory.
+    /// Breaks saving: the lock file path becomes a directory.
     fn break_saves(a: &FeedApp) -> std::path::PathBuf {
-        let tmp = format!("{}.tmp", a.state.path().display());
-        std::fs::create_dir_all(&tmp).unwrap();
-        tmp.into()
+        let lock = std::path::PathBuf::from(format!("{}.lock", a.state.path().display()));
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir_all(&lock).unwrap();
+        lock
     }
 
     #[test]
