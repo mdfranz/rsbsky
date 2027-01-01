@@ -166,6 +166,9 @@ case("review_since_backlog_without_terminal", ["review", "--since", "5", "--back
 # valid --theme beating invalid BSKYBAN_THEME reaches the credential check (exit 1); invalid --theme beating valid env exits 2.
 case("review_theme_flag_overrides_env", ["review", "--theme", "dracula"], env=dict(NO_CREDS, BSKYBAN_THEME="nope"))
 case("review_theme_unknown_flag_overrides_env", ["review", "--theme", "nope"], env=dict(NO_CREDS, BSKYBAN_THEME="dark"), cmp="status")
+case("posts_without_terminal", ["posts"], cmp="stderr_first_line")
+case("posts_theme_flag_overrides_env", ["posts", "--theme", "dracula"], env=dict(NO_CREDS, BSKYBAN_THEME="nope"))
+case("posts_theme_unknown_flag_overrides_env", ["posts", "--theme", "nope"], env=dict(NO_CREDS, BSKYBAN_THEME="dark"), cmp="status")
 case("block_command", ["block", "someone"])
 
 # ---------------------------------------------------------------- Phase 1: login and API errors

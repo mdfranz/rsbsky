@@ -625,6 +625,167 @@ def main():
     check("review exits cleanly after recovery", wait_for(lambda: "EXIT=0" in screen()))
     e.close()
 
+    # ---- 9e. Phase 6: compose, reply, share, like/unlike, delete & posts TUI
+    POST = "app.bsky.feed.post"
+    REPOST = "app.bsky.feed.repost"
+    LIKE = "app.bsky.feed.like"
+    me_p = prof("did:me", "me.test", "Me")
+    u1 = prof("did:u1", "user1.test", "User One")
+    other = prof("did:other", "other.test", "Other")
+    p6_items = [
+        entry("p0", u0, "hello from zero"),
+        entry("mine1", me_p, "my own post to delete"),
+        entry("p1", u1, "post to quote"),
+    ]
+    p6_routes = [
+        tl(p6_items, limit="100"),
+        tl(p6_items, limit="50"),
+        create(POST, "at://did:me/app.bsky.feed.post/pub1"),
+        create(REPOST, "at://did:me/app.bsky.feed.repost/rp1"),
+        create(LIKE, "at://did:me/app.bsky.feed.like/lk1"),
+        delete(LIKE),
+        delete(POST),
+    ]
+    e = Env(p6_routes)
+    start(e, "%s --refresh 0" % binp, w=110, h=30)
+    check("Phase 6 feed loads with write/interaction hints", wait_for(lambda: "User Zero" in screen() and "r reply" in screen() and "t share" in screen() and "h like" in screen() and "n new post" in screen()), screen())
+
+    # n: compose new post with link facet
+    tmux("send-keys", "-t", "t", "n")
+    check("n opens the compose view", wait_for(lambda: "New post" in screen() and "What's up?" in screen() and "0/300" in screen() and "enter post" in screen()), screen())
+    tmux("send-keys", "-t", "t", "-l", "hello https://example.com")
+    check("compose updates live grapheme counter", wait_for(lambda: "25/300" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Enter")
+    check("Enter publishes post and returns to timeline", wait_for(lambda: "New post" not in screen() and "User Zero" in screen() and any(x in screen() for x in ("posted https://bsky.app/profile/did:me/post/pub1", "no new posts", "new post"))), screen())
+    w = writes(e)
+    post_req = [r for r in w if r["path"].endswith("createRecord") and r["body"]["collection"] == POST][-1]
+    facets = post_req["body"]["record"].get("facets", [])
+    check("compose createRecord sends text and link facet", post_req["body"]["record"]["text"] == "hello https://example.com" and any(f["features"][0]["uri"] == "https://example.com" for f in facets), post_req)
+
+    # r: reply to selected post
+    tmux("send-keys", "-t", "t", "r")
+    check("r opens reply composer with context header", wait_for(lambda: "Reply to @user0.test" in screen() and "▎ hello from zero" in screen() and "enter reply" in screen()), screen())
+    tmux("send-keys", "-t", "t", "-l", "nice post")
+    tmux("send-keys", "-t", "t", "Enter")
+    check("reply publishes and returns to timeline", wait_for(lambda: "Reply to @" not in screen() and "User Zero" in screen() and any(x in screen() for x in ("posted https://bsky.app/profile/did:me/post/pub1", "no new posts", "new post"))), screen())
+    reply_req = [r for r in writes(e) if r["path"].endswith("createRecord") and r["body"]["collection"] == POST][-1]
+    reply_ref = reply_req["body"]["record"].get("reply", {})
+    check("reply createRecord sends parent and root refs", reply_ref.get("parent", {}).get("uri") == "at://did:u0/app.bsky.feed.post/p0" and reply_ref.get("root", {}).get("uri") == "at://did:u0/app.bsky.feed.post/p0", reply_req)
+
+    # t: plain repost + duplicate-repost guard
+    tmux("send-keys", "-t", "t", "t")
+    check("t opens share composer with repost hint", wait_for(lambda: "Share @user0.test's post" in screen() and "Add a comment to quote it" in screen() and "enter share (no comment: plain repost)" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Enter")
+    check("bare Enter on share reposts the post", wait_for(lambda: "Share @" not in screen() and "User Zero" in screen() and any(x in screen() for x in ("reposted", "no new posts", "new post"))), screen())
+    rp_reqs = [r for r in writes(e) if r["path"].endswith("createRecord") and r["body"]["collection"] == REPOST]
+    check("repost createRecord targets selected post", len(rp_reqs) == 1 and rp_reqs[0]["body"]["record"]["subject"]["uri"] == "at://did:u0/app.bsky.feed.post/p0", rp_reqs)
+    n_before = len(writes(e))
+    tmux("send-keys", "-t", "t", "t")
+    wait_for(lambda: "Share @user0.test's post" in screen())
+    tmux("send-keys", "-t", "t", "Enter")
+    check("duplicate repost guard blocks second plain repost", wait_for(lambda: "you already reposted this post" in screen()) and len(writes(e)) == n_before, screen())
+
+    # h: like and unlike
+    tmux("send-keys", "-t", "t", "h")
+    check("h likes the selected post and shows heart", wait_for(lambda: "liked" in screen() and "♥" in screen()), screen())
+    lk_reqs = [r for r in writes(e) if r["path"].endswith("createRecord") and r["body"]["collection"] == LIKE]
+    check("like createRecord targets selected post", len(lk_reqs) == 1 and lk_reqs[0]["body"]["record"]["subject"]["uri"] == "at://did:u0/app.bsky.feed.post/p0", lk_reqs)
+    tmux("send-keys", "-t", "t", "h")
+    check("second h unlikes the post and clears heart", wait_for(lambda: "removed your like" in screen() and "♥" not in [l for l in screen().splitlines() if "User Zero" in l][0]), screen())
+    ul_reqs = [r for r in writes(e) if r["path"].endswith("deleteRecord") and r["body"]["collection"] == LIKE]
+    check("unlike deleteRecord uses created like rkey", len(ul_reqs) == 1 and ul_reqs[0]["body"]["rkey"] == "lk1", ul_reqs)
+
+    # d: reject non-own post, two-press delete on own post
+    tmux("send-keys", "-t", "t", "d")
+    check("d refuses to delete another author's post", wait_for(lambda: "you can only delete your own posts" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Down")
+    check("selecting own post shows d delete hint", wait_for(lambda: "d delete" in screen() and re.search(r"^▸ .*Me ", screen(), re.M) is not None), screen())
+    tmux("send-keys", "-t", "t", "d")
+    check("first d asks confirmation", wait_for(lambda: "Press d again to delete this post." in screen()), screen())
+    tmux("send-keys", "-t", "t", "d")
+    check("second d deletes own post from view", wait_for(lambda: "deleted post" in screen() and "my own post to delete" not in screen()), screen())
+    del_reqs = [r for r in writes(e) if r["path"].endswith("deleteRecord") and r["body"]["collection"] == POST]
+    check("delete-post deleteRecord uses own post rkey", len(del_reqs) == 1 and del_reqs[0]["body"]["rkey"] == "mine1", del_reqs)
+
+    # t: quote post (User One is now selected after deleting mine1)
+    check("User One is selected after deletion", wait_for(lambda: re.search(r"^▸ .*User One", screen(), re.M) is not None), screen())
+    tmux("send-keys", "-t", "t", "t")
+    check("t opens share composer for User One", wait_for(lambda: "Share @user1.test's post" in screen()), screen())
+    tmux("send-keys", "-t", "t", "-l", "my thoughts")
+    tmux("send-keys", "-t", "t", "Enter")
+    check("quote post publishes and returns to timeline", wait_for(lambda: "Share @" not in screen() and "User One" in screen() and any(x in screen() for x in ("posted https://bsky.app/profile/did:me/post/pub1", "no new posts", "new post"))), screen())
+    quote_req = [r for r in writes(e) if r["path"].endswith("createRecord") and r["body"]["collection"] == POST][-1]
+    q_embed = quote_req["body"]["record"].get("embed", {})
+    check("quote createRecord embeds record ref", q_embed.get("$type") == "app.bsky.embed.record" and q_embed.get("record", {}).get("uri") == "at://did:u1/app.bsky.feed.post/p1", quote_req)
+
+    tmux("send-keys", "-t", "t", "q")
+    check("Phase 6 feed session exits cleanly", wait_for(lambda: "EXIT=0" in screen()))
+    _, au = reads(e)
+    want_p6 = ["post", "post", "repost", "like", "unlike", "delete-post", "post"]
+    check("Phase 6 audit trail matches expected actions and via fields",
+          [x["action"] for x in au] == want_p6
+          and all(x["ok"] is True and x["source"] == "tui:following" for x in au)
+          and au[1].get("via") == "reply to at://did:u0/app.bsky.feed.post/p0"
+          and au[6].get("via") == "quote of at://did:u1/app.bsky.feed.post/p1", au)
+    if a.go_bin:
+        out = subprocess.run([os.path.abspath(a.go_bin), "log", "--json"], env={"PATH": "/usr/bin:/bin", "HOME": e.tmp, "BSKYBAN_AUDIT": e.tmp + "/audit.jsonl"}, capture_output=True, text=True)
+        got = [json.loads(l) for l in out.stdout.splitlines()]
+        check("Go's `log --json` reads Phase 6 TUI events", out.returncode == 0 and [g["action"] for g in got] == want_p6, out.stdout + out.stderr)
+        out = subprocess.run([os.path.abspath(a.go_bin), "log"], env={"PATH": "/usr/bin:/bin", "HOME": e.tmp, "BSKYBAN_AUDIT": e.tmp + "/audit.jsonl"}, capture_output=True, text=True)
+        check("Go's `log` renders Phase 6 TUI events", out.returncode == 0 and "delete-post" in out.stdout and "repost" in out.stdout, out.stdout + out.stderr)
+    e.close()
+
+    # 9e-2: compose failure retains draft text and audits failure
+    e = Env([tl([entry("p0", u0, "hello")], limit="100"), tl([entry("p0", u0, "hello")], limit="50"),
+             create(POST, status=500, body={"error": "InternalServerError", "message": "post boom"})])
+    start(e, "%s --refresh 0" % binp, w=110, h=30)
+    wait_for(lambda: "User Zero" in screen())
+    tmux("send-keys", "-t", "t", "n")
+    wait_for(lambda: "New post" in screen())
+    tmux("send-keys", "-t", "t", "-l", "keep this draft")
+    tmux("send-keys", "-t", "t", "Enter")
+    check("failed post shows error and retains draft text", wait_for(lambda: "error: com.atproto.repo.createRecord: post boom (InternalServerError)" in screen() and "New post" in screen() and "keep this draft" in screen() and "15/300" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Escape")
+    check("Esc exits compose back to timeline", wait_for(lambda: "User Zero" in screen() and "New post" not in screen()), screen())
+    tmux("send-keys", "-t", "t", "q")
+    check("exits cleanly after failed compose", wait_for(lambda: "EXIT=0" in screen()))
+    _, au = reads(e)
+    check("failed post audited with ok=false", len(au) == 1 and au[0]["action"] == "post" and au[0]["ok"] is False and "post boom" in au[0]["error"], au)
+    e.close()
+
+    # 9e-3: rsbsky posts TUI (single-tab, skips reposts, refresh (+1 new), delete)
+    own_base = [
+        entry("m1", me_p, "first own post"),
+        entry("rp", other, "reposted by me", by=me_p),
+        entry("m2", me_p, "second own post"),
+    ]
+    own_new = entry("m0", me_p, "brand new own post", created="{AGO:1m}")
+    e = Env([
+        {"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": "did:me", "filter": "posts_with_replies"}, "body": {"feed": own_base}},
+        delete(POST),
+    ])
+    start(e, "%s posts --refresh 10s" % binp, w=110, h=30)
+    check("posts TUI shows single-tab header, own posts, and omits reposts",
+          wait_for(lambda: screen().splitlines()[0].startswith("bskyban posts") and "first own post" in screen() and "second own post" in screen())
+          and "reposted by me" not in screen() and "d delete" in screen() and "tab switch" not in screen(), screen())
+    tmux("send-keys", "-t", "t", "Down")
+    wait_for(lambda: "second own post" in screen())
+    e.pds.routes.insert(0, {"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": "did:me", "filter": "posts_with_replies"}, "body": {"feed": [own_new] + own_base}})
+    check("posts refresh holds new post when reading below top", wait_for(lambda: "(+1 new)" in screen().splitlines()[0], 16), screen())
+    tmux("send-keys", "-t", "t", "R")
+    check("R inserts new own post and jumps to top", wait_for(lambda: "brand new own post" in screen() and re.search(r"^▸ .*Me ", screen(), re.M) is not None), screen())
+    tmux("send-keys", "-t", "t", "d")
+    check("posts d asks confirmation", wait_for(lambda: "Press d again to delete this post." in screen()), screen())
+    tmux("send-keys", "-t", "t", "d")
+    check("posts second d deletes top post", wait_for(lambda: "deleted post" in screen() and "brand new own post" not in screen()), screen())
+    tmux("send-keys", "-t", "t", "q")
+    check("posts TUI exits cleanly", wait_for(lambda: "EXIT=0" in screen()))
+    del_reqs = [r for r in writes(e) if r["path"].endswith("deleteRecord") and r["body"]["collection"] == POST]
+    check("posts deleteRecord used m0 rkey", len(del_reqs) == 1 and del_reqs[0]["body"]["rkey"] == "m0", del_reqs)
+    _, au = reads(e)
+    check("posts delete audited", len(au) == 1 and au[0]["action"] == "delete-post" and au[0]["ok"] is True, au)
+    e.close()
+
     # ---- 10. raw bytes: OSC 8 links, redraw/scroll, clean shutdown sequence
     raw_checks(binp)
 
@@ -671,6 +832,7 @@ def raw_checks(binp):
     check("each visible post has its own link target", len(urls) >= 3 and all(re.match(rb"https://bsky\.app/profile/[^/]+/post/[a-z0-9]+$", u) for u in urls), urls)
     check("the link text is the age ('13mo' cell by cell)", b"".join(c for u, c in post_links[:4]).startswith(b"13mo"), post_links[:6])
     check("the alternate screen was entered and nothing hyperlinked leaked into text lines", b"\x1b[?1049h" in first)
+    check("bracketed paste was enabled on startup", b"\x1b[?2004h" in first, first[:200])
     # scroll: links must follow the posts (re-emitted for the new rows)
     os.write(master, b"\x1b[B" * 25)
     after = read(1.5)
@@ -692,6 +854,7 @@ def raw_checks(binp):
     p.wait(timeout=5)
     check("exit status 0", p.returncode == 0, p.returncode)
     check("shutdown closes hyperlinks, shows the cursor and leaves the alternate screen", b"\x1b]8;;\x1b\\" in tail and b"\x1b[?25h" in tail and b"\x1b[?1049l" in tail, tail[-200:])
+    check("bracketed paste was disabled on shutdown", b"\x1b[?2004l" in tail, tail[-200:])
     os.close(master)
     e.close()
 

@@ -9,7 +9,7 @@ rsbsky is one binary plus a library crate. `src/main.rs` is four lines; everythi
 ```mermaid
 graph TD
     subgraph "Front ends"
-        TUI[src/tui: feed & review views\nstate machine + renderer + runtime]
+        TUI[src/tui: feed, review & posts views\nstate machine + composer + renderer + runtime]
         CMD[src/commands.rs: list, show, block, follow,\nkeep, baseline, log, posts --list/--json,\npost, delete-post, like, unlike]
         FEED[src/cli.rs: feed --list]
     end
@@ -49,7 +49,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 | `app` | `App` (client + state + audit): `is_new`, `feed_candidates`, `followers`, and `create_for` / `delete_for` / `viewer_uri` mapping a decision to a block or follow record |
 | `bsky` | `Client` (XRPC), and the data model: `Profile`, `Post`, `FeedItem`, `Repost` in `profile.rs`, `post.rs`, `feed.rs`; record writes in `records.rs` |
 | `store` | `State` (`state.json`, file-locked atomic writes via `<state_path>.lock`, reload-before-mutate, `put_missing`, rollback) and `Audit` (`audit.jsonl` writer and reader), plus the default file locations |
-| `tui` | `feed.rs` (the pure multi-tab state machine for `feed`, `review`, and `posts` modes), `compose.rs` (compose/reply/share/like/delete state machine and API runners; key bindings stay gated behind `compose_enabled` until #23 draws the composer), `render.rs` (drawing), `detail.rs` (two-panel profile/post/candidate lines & wrap cache), `actions.rs` (decisions & profile invalidation), `picker.rs` (link picker, browser launch), `links.rs` (OSC 8), `runtime.rs` (event loop, shared startup page-1 fetch, terminal guard), `theme.rs` |
+| `tui` | `feed.rs` (the pure multi-tab state machine for `feed`, `review`, and `posts` modes), `compose.rs` (compose/reply/share/like/delete state machine and API runners), `render.rs` (list, two-panel detail, compose view, and `posts` single-tab layout), `detail.rs` (two-panel profile/post/candidate lines & wrap cache), `actions.rs` (decisions & profile invalidation), `picker.rs` (link picker, browser launch), `links.rs` (OSC 8), `runtime.rs` (event loop, shared startup page-1 fetch, bracketed paste, terminal guard), `theme.rs` |
 | `termtext` | Making untrusted text safe for a terminal: sanitizing, URL detection, link-preserving wrapping, width truncation, `human_age` |
 
 ## Components
@@ -61,7 +61,7 @@ main -> cli -> tui, commands -> app -> store, bsky -> termtext
 1. `log` and `themes` run immediately and **need no login**.
 2. For `feed`, `posts` and `review` the theme is validated *before* credentials are read, so an unknown `--theme` or `BSKYBAN_THEME` exits 2 without a password or the network. Printed lists (`feed --list`, `posts --list/--json`) deliberately ignore `BSKYBAN_THEME`.
 3. `BSKY_HANDLE` / `BSKY_APP_PASSWORD` are read, the state and audit paths resolved, `state.json` loaded, and `Client::login` creates a session.
-4. The command runs: `feed --list` and `posts --list/--json` print, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, and the rest (`log`, `list`, `baseline`, `show`, `block/unblock/follow/unfollow/keep`, `post/delete-post/like/unlike`) go through `commands::Ctx`. Commands that are not ported yet (the interactive `posts` TUI) fail with `not yet implemented ... (planned: phase N)`.
+4. The command runs: `feed --list` and `posts --list/--json` print, `feed` starts the multi-tab TUI (`Following` + `Reposts`), `review` starts the single-tab follower review TUI, `posts` starts the single-tab own-posts TUI, and the rest (`log`, `list`, `baseline`, `show`, `block/unblock/follow/unfollow/keep`, `post/delete-post/like/unlike`) go through `commands::Ctx`. No temporary command stubs remain.
 
 Exit codes: `0` ok, `1` failure, `2` usage. clap handles flag and subcommand errors; `CliError::{Usage, Failure, Plain}` carries the rest. Option validation that Go did after login (a missing identifier) happens before it here, which is a documented difference.
 
@@ -158,6 +158,10 @@ A check reads up to 4 pages of 50, stops at the first page that overlaps somethi
 - **Undo restores the prior decision and its relationship.** Recreating a lifted record yields a new URI, so the earlier history entry is updated and a later undo deletes the replacement.
 - **One action at a time.** Quitting while one runs waits for it, its save and its audit event; a failure cancels the quit.
 - **Confirmations.** Blocking someone you follow and unfollowing both need a second keypress; any other key cancels.
+
+#### Composing, sharing, liking, deleting and `posts` view (`compose.rs`)
+
+`n` (new post), `r` (reply with root/parent threading), and `t` (share: quote post with comment, or plain repost on blank Enter with a session duplicate-repost guard) open the single-line grapheme-safe composer (`ComposeInput`, live 300-grapheme counter, horizontal cursor windowing, bracketed paste flattening line breaks and tabs to spaces). Failed publishes retain the draft and cancel any deferred quit; successful publishes audit the action and trigger a manual refresh check. `h` toggles like/unlike across every cached copy of the post, and `d` deletes your own selected post after a second confirmation press. `rsbsky posts` reuses `FeedApp` in single-tab `Mode::Posts` backed by `getAuthorFeed` (`posts_with_replies`, skipping reposts).
 
 ### 6. Rendering remote text safely (`src/termtext.rs`)
 
