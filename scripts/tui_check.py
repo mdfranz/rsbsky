@@ -95,12 +95,12 @@ class Env:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-def start(env, cmd, w=100, h=30):
+def start(env, cmd, w=100, h=30, after=""):
     tmux("kill-server")
     for _ in range(10):
         time.sleep(0.3)
         r = tmux("new-session", "-d", "-s", "t", "-x", str(w), "-y", str(h),
-                 "env -i %s %s; echo EXIT=$?; sleep 30" % (env.envstr(), cmd))
+                 "env -i %s %s; echo EXIT=$?; %s sleep 30" % (env.envstr(), cmd, after))
         if r.returncode == 0:
             return
     raise RuntimeError(r.stderr)
@@ -125,7 +125,7 @@ def main():
 
     # ---- 1. renders, navigates, quits cleanly
     e = Env(timeline())
-    start(e, "%s" % binp)
+    start(e, "%s" % binp, after="stty -a;")
     check("first screen shows the timeline", wait_for(lambda: "Following" in screen() and "User 0" in screen()), screen())
     s = screen()
     check("title row and footer hints", s.splitlines()[0].startswith("bskyban   Following") and "q quit" in s, s)
@@ -144,9 +144,7 @@ def main():
     check("alternate screen restored", flag("#{alternate_on}") == "0")
     check("cursor visible again", flag("#{cursor_flag}") == "1")
     tmux("send-keys", "-t", "t", "", "")
-    st = subprocess.run(["tmux", "-L", SOCK, "send-keys", "-t", "t", "stty -a | grep -o -- '-\\?icanon\\|-\\?echo ' | tr '\\n' ' '; echo", "Enter"], capture_output=True)
-    time.sleep(0.5)
-    check("tty is cooked again (icanon, echo)", "icanon" in screen() and "-icanon" not in screen(), screen())
+    check("tty is cooked again (icanon, echo)", wait_for(lambda: "icanon" in screen() and "-icanon" not in screen() and "echo" in screen() and "-echo " not in screen()), screen())
     check("no audit file is created by plain browsing", not os.path.exists(e.tmp + "/audit.jsonl"))
     check("state file untouched", not os.path.exists(e.tmp + "/state.json"))
     e.close()
@@ -184,7 +182,9 @@ def main():
     kids = subprocess.run(["pgrep", "-P", pid], capture_output=True, text=True).stdout.split()
     target = None
     for k in kids:  # `env` execs the binary, so the child of the shell is rsbsky
-        if "rsbsky" in open("/proc/%s/cmdline" % k).read():
+        proc_cmd = "/proc/%s/cmdline" % k
+        cmd = open(proc_cmd).read() if os.path.exists(proc_cmd) else subprocess.run(["ps", "-p", k, "-o", "command="], capture_output=True, text=True).stdout
+        if "rsbsky" in cmd:
             target = k
     check("found the rsbsky process", target is not None, kids)
     if target:
@@ -478,8 +478,10 @@ def main():
     check("F lists the accounts the author follows", wait_for(lambda: "Accounts followed by @user0.test" in screen() and "Ex One" in screen() and "@x1.test" in screen() and "1 of 2+" in screen()), screen())
     gf = [r for r in e.pds.trace if r["path"].endswith("getFollows")]
     check("...requested for that author, 100 per page", gf and gf[0]["query"]["actor"] == ["did:u0"] and gf[0]["query"]["limit"] == ["100"], gf)
-    tmux("send-keys", "-t", "t", "Right", "Right")
-    check("moving to the end pages in more", wait_for(lambda: "Ex Three" in screen() and "@x3.test" in screen() and "3 of 3" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Right")
+    check("moving near the end pages in more", wait_for(lambda: "Ex Two" in screen() and "2 of 3" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Right")
+    check("moving to the end shows the loaded account", wait_for(lambda: "Ex Three" in screen() and "@x3.test" in screen() and "3 of 3" in screen()), screen())
     tmux("send-keys", "-t", "t", "k")
     time.sleep(0.3)
     check("decision keys do nothing inside the browser", not os.path.exists(e.tmp + "/state.json"))
@@ -487,6 +489,140 @@ def main():
     check("q closes the browser instead of quitting", wait_for(lambda: "Accounts followed by" not in screen() and "User Zero" in screen()) and "EXIT" not in screen(), screen())
     tmux("send-keys", "-t", "t", "q")
     wait_for(lambda: "EXIT=0" in screen())
+    e.close()
+
+    # ---- 9d. Phase 5: Reposts tab, refresh candidate merge, review mode & Go log round-trip
+    r1 = prof("did:r1", "r1.test", "R1")
+    r2 = prof("did:r2", "r2.test", "R2")
+    u0 = prof("did:u0", "user0.test", "User Zero")
+    u3 = prof("did:u3", "user3.test", "User Three")
+    fresh_rep_author = prof("did:freshrep", "freshrep.test", "Fresh Reposted")
+    base_norm = entry("p0", u0, "normal post")
+    base_rep = entry("rp0", u3, "reposted thought", by=r1)
+    fresh_rep = entry("rp1", fresh_rep_author, "fresh reposted thought", by=r2, created="{AGO:1m}")
+    rep_routes = [
+        tl([base_norm, base_rep], limit="100"),
+        tl([base_norm, base_rep], limit="50"),
+        {"path": "/xrpc/app.bsky.actor.getProfile", "q": {"actor": "did:u3"}, "body": dict(u3, description="Bio of u3", createdAt="{AGO:400d}", followersCount=10, followsCount=5, postsCount=20)},
+        {"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": "did:u3"}, "body": {"feed": []}},
+        {"path": "/xrpc/app.bsky.actor.getProfile", "q": {"actor": "did:freshrep"}, "body": dict(fresh_rep_author, description="Bio of freshrep", createdAt="{AGO:300d}", followersCount=5, followsCount=2, postsCount=8)},
+        {"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": "did:freshrep"}, "body": {"feed": []}},
+    ]
+    e = Env(rep_routes)
+    start(e, "%s --refresh 10s" % binp, w=110, h=30)
+    wait_for(lambda: "User Zero" in screen())
+    check("multi-tab header shows Following and Reposts (1)", "Following" in screen().splitlines()[0] and "Reposts (1)" in screen().splitlines()[0], screen())
+    tmux("send-keys", "-t", "t", "Tab")
+    check("Tab opens Reposts tab with context and hints", wait_for(lambda: "Reposted by @r1.test" in screen() and "Reposted post" in screen() and "1 of 1" in screen() and "Account age" in screen() and "Recent posts" in screen()), screen())
+    check("Reposts hints show s skip and tab switch", "s skip" in screen() and "tab switch" in screen(), screen())
+    e.pds.routes.insert(0, tl([fresh_rep, base_norm, base_rep], limit="50"))
+    check("refresh merges new repost candidate without moving selection", wait_for(lambda: "Reposts (2)" in screen().splitlines()[0] and "1 of 2" in screen() and "User Three" in screen(), 16), screen())
+    tmux("send-keys", "-t", "t", "s")
+    check("s skips and advances to merged candidate", wait_for(lambda: "2 of 2" in screen() and "Fresh Reposted" in screen() and "Reposted by @r2.test" in screen()), screen())
+    tmux("send-keys", "-t", "t", "k")
+    check("k keeps last candidate and shows caught up", wait_for(lambda: "All caught up — nothing new." in screen()), screen())
+    tmux("send-keys", "-t", "t", "Left")
+    check("Left returns to candidate with kept badge", wait_for(lambda: "2 of 2" in screen() and "● kept" in screen()), screen())
+    tmux("send-keys", "-t", "t", "q")
+    check("Reposts session exits cleanly", wait_for(lambda: "EXIT=0" in screen()))
+    st, au = reads(e)
+    check("Reposts state saved skip and keep", st and st["entries"]["did:u3"]["decision"] == "skipped" and st["entries"]["did:freshrep"]["decision"] == "kept", st)
+    check("Reposts audit uses tui:reposts with via", [x["action"] for x in au] == ["skip", "keep"] and all(x["source"] == "tui:reposts" for x in au) and [x["via"] for x in au] == ["r1.test", "r2.test"], au)
+    if a.go_bin:
+        out = subprocess.run([os.path.abspath(a.go_bin), "log", "--json"], env={"PATH": "/usr/bin:/bin", "HOME": e.tmp, "BSKYBAN_AUDIT": e.tmp + "/audit.jsonl"}, capture_output=True, text=True)
+        got = [json.loads(l) for l in out.stdout.splitlines()]
+        check("Go's `log --json` reads tui:reposts events", out.returncode == 0 and [g["source"] for g in got] == ["tui:reposts", "tui:reposts"] and [g.get("via", "") for g in got] == ["r1.test", "r2.test"], out.stdout + out.stderr)
+        out = subprocess.run([os.path.abspath(a.go_bin), "log"], env={"PATH": "/usr/bin:/bin", "HOME": e.tmp, "BSKYBAN_AUDIT": e.tmp + "/audit.jsonl"}, capture_output=True, text=True)
+        check("Go's `log` renders tui:reposts events", out.returncode == 0 and "skip" in out.stdout and "keep" in out.stdout and "tui:reposts" in out.stdout, out.stdout + out.stderr)
+    e.close()
+
+    # review mode: single-tab navigation + b/f/k/s/u/U + Go log read-back
+    rev0 = prof("did:rev0", "rev0.test", "Rev Zero")
+    rev1 = prof("did:rev1", "rev1.test", "Rev One")
+    rev2 = prof("did:rev2", "rev2.test", "Rev Two")
+    rev_full = [
+        dict(rev0, description="Bio 0", createdAt="{AGO:400d}", followersCount=12, followsCount=6, postsCount=24),
+        dict(rev1, description="Bio 1", createdAt="{AGO:400d}", followersCount=15, followsCount=5, postsCount=30),
+        dict(rev2, description="Bio 2", createdAt="{AGO:400d}", followersCount=20, followsCount=4, postsCount=40),
+    ]
+    rev_routes = [
+        {"path": "/xrpc/app.bsky.graph.getFollowers", "body": {"followers": [rev0, rev1, rev2]}},
+        {"path": "/xrpc/app.bsky.actor.getProfiles", "body": {"profiles": rev_full}},
+        create(BLOCK, "at://did:me/app.bsky.graph.block/rb1"),
+        create(FOLLOW, "at://did:me/app.bsky.graph.follow/rf1"),
+        delete(FOLLOW),
+    ]
+    for p in rev_full:
+        rev_routes.append({"path": "/xrpc/app.bsky.actor.getProfile", "q": {"actor": p["did"]}, "body": p})
+        rev_routes.append({"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": p["did"]}, "body": {"feed": []}})
+    e = Env(rev_routes)
+    start(e, "%s review" % binp, w=110, h=30)
+    check("review shows single-tab header and first follower", wait_for(lambda: screen().splitlines()[0].startswith("bskyban review") and "1 of 3" in screen() and "Rev Zero" in screen() and "Recent posts" in screen()), screen())
+    s = screen()
+    check("review hints omit tab switch and R refresh", "s skip" in s and "tab switch" not in s and "R refresh" not in s, s)
+    tmux("send-keys", "-t", "t", "l")
+    check("review l advances to second follower", wait_for(lambda: "2 of 3" in screen() and "Rev One" in screen()), screen())
+    tmux("send-keys", "-t", "t", "h")
+    check("review h goes back to first follower", wait_for(lambda: "1 of 3" in screen() and "Rev Zero" in screen()), screen())
+    tmux("send-keys", "-t", "t", "s")
+    check("review s skips and advances", wait_for(lambda: "2 of 3" in screen() and "Rev One" in screen()), screen())
+    tmux("send-keys", "-t", "t", "f")
+    check("review f follows and advances", wait_for(lambda: "3 of 3" in screen() and "Rev Two" in screen()), screen())
+    tmux("send-keys", "-t", "t", "h")
+    check("review h returns to followed follower", wait_for(lambda: "2 of 3" in screen() and "Rev One" in screen()), screen())
+    tmux("send-keys", "-t", "t", "u")
+    check("review u asks confirmation", wait_for(lambda: "Unfollow @rev1.test? Press u again to confirm." in screen()), screen())
+    tmux("send-keys", "-t", "t", "u")
+    check("review second u unfollows", wait_for(lambda: "unfollowed @rev1.test" in screen()), screen())
+    tmux("send-keys", "-t", "t", "f")
+    check("review f re-follows and advances", wait_for(lambda: "3 of 3" in screen() and "Rev Two" in screen()), screen())
+    tmux("send-keys", "-t", "t", "k")
+    check("review k keeps and shows caught up", wait_for(lambda: "All caught up — nothing new." in screen()), screen())
+    tmux("send-keys", "-t", "t", "U")
+    check("review U undoes keep and returns to candidate", wait_for(lambda: "3 of 3" in screen() and "undid kept for @rev2.test" in screen()), screen())
+    tmux("send-keys", "-t", "t", "b")
+    check("review b blocks and shows caught up", wait_for(lambda: "All caught up — nothing new." in screen()), screen())
+    tmux("send-keys", "-t", "t", "q")
+    check("review exits cleanly", wait_for(lambda: "EXIT=0" in screen()))
+    st, au = reads(e)
+    check("review state records skip/follow/block", st and st["entries"]["did:rev0"]["decision"] == "skipped" and st["entries"]["did:rev1"]["decision"] == "followed" and st["entries"]["did:rev2"]["decision"] == "blocked", st)
+    want_actions = ["skip", "follow", "unfollow", "follow", "keep", "undo", "block"]
+    check("review audit trail uses tui:review", [x["action"] for x in au] == want_actions and all(x["source"] == "tui:review" for x in au), au)
+    if a.go_bin:
+        out = subprocess.run([os.path.abspath(a.go_bin), "log", "--json"], env={"PATH": "/usr/bin:/bin", "HOME": e.tmp, "BSKYBAN_AUDIT": e.tmp + "/audit.jsonl"}, capture_output=True, text=True)
+        got = [json.loads(l) for l in out.stdout.splitlines()]
+        check("Go's `log --json` reads tui:review events", out.returncode == 0 and [g["action"] for g in got] == want_actions and all(g["source"] == "tui:review" for g in got), out.stdout + out.stderr)
+        out = subprocess.run([os.path.abspath(a.go_bin), "log"], env={"PATH": "/usr/bin:/bin", "HOME": e.tmp, "BSKYBAN_AUDIT": e.tmp + "/audit.jsonl"}, capture_output=True, text=True)
+        check("Go's `log` renders tui:review events", out.returncode == 0 and "tui:review" in out.stdout and "block" in out.stdout, out.stdout + out.stderr)
+    e.close()
+
+    # review mode: read-only state directory recovery with r
+    ro_routes = [
+        {"path": "/xrpc/app.bsky.graph.getFollowers", "body": {"followers": [rev0, rev1]}},
+        {"path": "/xrpc/app.bsky.actor.getProfiles", "body": {"profiles": rev_full[:2]}},
+        create(BLOCK, "at://did:me/app.bsky.graph.block/rro1"),
+    ]
+    for p in rev_full[:2]:
+        ro_routes.append({"path": "/xrpc/app.bsky.actor.getProfile", "q": {"actor": p["did"]}, "body": p})
+        ro_routes.append({"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": p["did"]}, "body": {"feed": []}})
+    e = Env(ro_routes)
+    os.makedirs(e.tmp + "/ro")
+    e.env["BSKYBAN_STATE"] = e.tmp + "/ro/state.json"
+    os.chmod(e.tmp + "/ro", 0o500)
+    start(e, "%s review" % binp, w=110, h=30)
+    wait_for(lambda: "Rev Zero" in screen())
+    tmux("send-keys", "-t", "t", "b")
+    check("review save failure keeps action pending", wait_for(lambda: "action completed; decision has not been saved" in screen() and "r retry saving" in screen() and "1 of 2" in screen()), screen())
+    n = len(writes(e))
+    tmux("send-keys", "-t", "t", "q")
+    check("review quit is refused while save pending", wait_for(lambda: "press r to retry saving before quitting" in screen()) and "EXIT" not in screen(), screen())
+    os.chmod(e.tmp + "/ro", 0o700)
+    tmux("send-keys", "-t", "t", "r")
+    check("review r saves decision and advances without second mutation", wait_for(lambda: os.path.exists(e.tmp + "/ro/state.json") and "2 of 2" in screen()) and len(writes(e)) == n == 1, screen())
+    st = json.load(open(e.tmp + "/ro/state.json"))
+    check("review recovered state has blocked decision", st["entries"]["did:rev0"]["decision"] == "blocked", st)
+    tmux("send-keys", "-t", "t", "q")
+    check("review exits cleanly after recovery", wait_for(lambda: "EXIT=0" in screen()))
     e.close()
 
     # ---- 10. raw bytes: OSC 8 links, redraw/scroll, clean shutdown sequence

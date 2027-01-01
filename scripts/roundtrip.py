@@ -117,7 +117,8 @@ def main():
 
         # 6. files written by Rust keep Go's permissions
         mode = lambda p: oct(os.stat(p).st_mode & 0o777)
-        check("state.json is 0600 and audit.jsonl is 0600", mode(state) == "0o600" and mode(audit) == "0o600", (mode(state), mode(audit)))
+        lock = state + ".lock"
+        check("state.json, state.json.lock and audit.jsonl are 0600", mode(state) == "0o600" and os.path.exists(lock) and mode(lock) == "0o600" and mode(audit) == "0o600", (mode(state), os.path.exists(lock), mode(lock) if os.path.exists(lock) else None, mode(audit)))
     finally:
         pds.close()
         shutil.rmtree(tmp, ignore_errors=True)
