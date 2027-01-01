@@ -616,7 +616,6 @@ mod tests {
         );
         a.follow_loading = false;
         a.loading = false;
-        a.compose_enabled = true;
         a.width = 100;
         a.height = 30;
         a.items = vec![
@@ -1024,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_keys_are_disabled_by_default_until_renderer_lands() {
+    fn compose_keys_enabled_by_default_in_feed_and_posts_and_disabled_in_review() {
         let now = Now::current();
         for is_posts in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1055,21 +1054,34 @@ mod tests {
             a.height = 30;
             a.items = vec![make_item("p1", "did:me", "me.test", "hello")];
 
-            for ch in ['n', 'r', 't', 'h', 'd', 'd'] {
-                let eff = a.on_key(key(KeyCode::Char(ch)), now);
-                assert!(!a.composing && !a.busy, "key {ch} should be disabled");
-                assert!(
-                    !eff.iter().any(|e| matches!(
-                        e,
-                        Effect::Post { .. }
-                            | Effect::Repost { .. }
-                            | Effect::Like(_)
-                            | Effect::DeletePost(_)
-                    )),
-                    "key {ch} emitted unexpected write effect: {eff:?}"
-                );
-            }
-            assert_eq!(a.on_key(key(KeyCode::Char('q')), now), vec![Effect::Quit]);
+            a.on_key(key(KeyCode::Char('n')), now);
+            assert!(a.composing, "n opens composer (is_posts={is_posts})");
+            a.on_key(key(KeyCode::Esc), now);
+            assert!(!a.composing);
+            let eff = a.on_key(key(KeyCode::Char('h')), now);
+            assert!(matches!(eff.as_slice(), [Effect::Like(_)]));
+            a.busy = false;
+            a.on_key(key(KeyCode::Char('d')), now);
+            assert!(a.confirm.starts_with("del:"));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = FeedApp::new_review(
+            Theme::named("dark", true, true),
+            false,
+            "did:me",
+            "me.test",
+            State::new(dir.path().join("state.json")),
+        );
+        r.loading = false;
+        r.list = vec![crate::bsky::Profile {
+            did: "did:f0".into(),
+            handle: "f0.test".into(),
+            ..Default::default()
+        }];
+        for ch in ['n', 'r', 't', 'd'] {
+            let eff = r.on_key(key(KeyCode::Char(ch)), now);
+            assert!(!r.composing && !r.busy && eff.is_empty());
         }
     }
 

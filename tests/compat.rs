@@ -140,6 +140,71 @@ async fn review_theme_precedence_and_flag_validation() {
 }
 
 #[tokio::test]
+async fn posts_without_terminal_logs_in_and_reports_tty_error() {
+    let server = MockServer::start().await;
+    mock_login(&server, 2).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"feed": []})))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    for args in [&["posts"][..], &["posts", "--refresh", "0", "--fancy"][..]] {
+        let out = run_cli(&server.uri(), args, &[]).await;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "args={args:?} stderr={stderr}");
+        assert!(stdout.is_empty(), "args={args:?} stdout={stdout}");
+        assert!(
+            stderr.contains("error: the posts view needs a terminal (use --list for plain output)"),
+            "args={args:?} stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("not yet implemented"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn posts_theme_precedence_and_flag_validation() {
+    let server = MockServer::start().await;
+    mock_login(&server, 1).await;
+
+    // Valid --theme overrides invalid BSKYBAN_THEME and reaches the TTY check after login.
+    let out = run_cli(
+        &server.uri(),
+        &["posts", "--theme", "DrAcUlA"],
+        &[("BSKYBAN_THEME", "nope")],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        stderr.contains("error: the posts view needs a terminal (use --list for plain output)"),
+        "stderr={stderr}"
+    );
+
+    // Invalid --theme overrides valid BSKYBAN_THEME and fails with exit 2 before login.
+    let out = run_cli(
+        &server.uri(),
+        &["posts", "--theme", "nope"],
+        &[("BSKYBAN_THEME", "dark")],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("unknown theme"), "stderr={stderr}");
+
+    // Invalid BSKYBAN_THEME with no --theme fails with exit 2 before login.
+    let out = run_cli(&server.uri(), &["posts"], &[("BSKYBAN_THEME", "nope")]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("unknown theme"), "stderr={stderr}");
+}
+
+#[tokio::test]
 async fn feed_pages_and_backlog_without_terminal() {
     let server = MockServer::start().await;
     mock_login(&server, 1).await;
@@ -279,10 +344,13 @@ async fn posts_list_and_json_paginate_skip_reposts_and_ignore_bad_theme_env() {
         "{stdout}"
     );
 
-    // Plain `posts` remains a Phase 6 TUI stub until #23 lands.
+    // Plain `posts` without a terminal reports the TTY error instead of a stub.
     let (out, _) = run_cli_stdin(&server.uri(), &["posts"], "", &[]).await;
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("posts: not yet implemented"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("error: the posts view needs a terminal (use --list for plain output)")
+    );
 }
 
 #[tokio::test]

@@ -318,8 +318,6 @@ pub struct FeedApp {
     // States that block automatic insertion once later phases add them (detail view,
     // composer, busy actions). Always false in Phase 2, but already consulted.
     pub in_post: bool,
-    /// Stays false until #23 draws the composer and updates `hint_items()`.
-    pub(super) compose_enabled: bool,
     pub composing: bool,
     pub reply_to: Option<FeedItem>,
     pub quoting: Option<FeedItem>,
@@ -420,7 +418,6 @@ impl FeedApp {
             fresh: HashMap::new(),
             animating: false,
             in_post: false,
-            compose_enabled: false,
             composing: false,
             reply_to: None,
             quoting: None,
@@ -575,6 +572,17 @@ impl FeedApp {
                 .map(String::from)
                 .to_vec();
         }
+        if self.composing {
+            return if self.reply_to.is_some() {
+                ["enter reply", "esc cancel"].map(String::from).to_vec()
+            } else if self.quoting.is_some() {
+                ["enter share (no comment: plain repost)", "esc cancel"]
+                    .map(String::from)
+                    .to_vec()
+            } else {
+                ["enter post", "esc cancel"].map(String::from).to_vec()
+            };
+        }
         let mut items: Vec<&str> = if self.active() == TabId::Candidates {
             vec![
                 "← → move",
@@ -612,11 +620,14 @@ impl FeedApp {
             items.push("tab switch");
         }
         if self.has_timeline {
-            items.push("enter/o open link");
+            if self.own_item().is_some() {
+                items.push("d delete");
+            }
+            items.extend(["r reply", "t share", "h like", "enter/o open link"]);
             if self.selected().is_some_and(|i| !i.post.images.is_empty()) {
                 items.push("i open images");
             }
-            items.push("R refresh");
+            items.extend(["n new post", "R refresh"]);
         }
         items.extend(["F following", "q quit"]);
         items.into_iter().map(String::from).collect()
@@ -906,23 +917,23 @@ impl FeedApp {
         match key.code {
             KeyCode::Char('u') => return self.unfollow_key(&confirm),
             KeyCode::Char('F') => return self.open_follows(),
-            KeyCode::Char('n') if self.has_timeline && self.compose_enabled => {
+            KeyCode::Char('n') if self.has_timeline => {
                 self.start_compose(None, None);
                 return Vec::new();
             }
-            KeyCode::Char('r') if self.has_timeline && self.compose_enabled => {
+            KeyCode::Char('r') if self.has_timeline => {
                 if let Some(it) = self.selected() {
                     self.start_compose(Some(it), None);
                 }
                 return Vec::new();
             }
-            KeyCode::Char('t') if self.has_timeline && self.compose_enabled => {
+            KeyCode::Char('t') if self.has_timeline => {
                 if let Some(it) = self.selected().filter(|it| !it.uri.is_empty()) {
                     self.start_compose(None, Some(it));
                 }
                 return Vec::new();
             }
-            KeyCode::Char('h') if self.has_timeline && self.compose_enabled => {
+            KeyCode::Char('h') if self.has_timeline => {
                 return self.like_key();
             }
             KeyCode::Char('o') if self.has_timeline => {
@@ -1034,7 +1045,7 @@ impl FeedApp {
                 None
             }
             KeyCode::Char('U') => return self.undo_key(),
-            KeyCode::Char('d') if self.compose_enabled => return self.delete_key(confirm),
+            KeyCode::Char('d') => return self.delete_key(confirm),
             KeyCode::Char(c @ ('b' | 'f' | 'k')) => {
                 let effects = self.decision_key(c, confirm);
                 if !effects.is_empty() {
@@ -2546,7 +2557,11 @@ mod tests {
                 "u unfollow",
                 "U undo",
                 "tab switch",
+                "r reply",
+                "t share",
+                "h like",
                 "enter/o open link",
+                "n new post",
                 "R refresh",
                 "F following",
                 "q quit"
@@ -3646,11 +3661,13 @@ mod tests {
             ),
         );
 
-        // h and l do not navigate in feed mode (h is reserved for like).
+        // l does not navigate in feed mode; h likes instead of navigating left.
         a.on_key(key(KeyCode::Char('l')), now);
         assert_eq!(a.idx, 0);
-        a.on_key(key(KeyCode::Char('h')), now);
+        let eff = a.on_key(key(KeyCode::Char('h')), now);
         assert_eq!(a.idx, 0);
+        assert!(matches!(eff.as_slice(), [Effect::Like(_)]), "{eff:?}");
+        a.busy = false;
 
         // Up/Down/PgDn/PgUp scroll the right panel.
         a.on_key(key(KeyCode::Down), now);
@@ -3936,13 +3953,22 @@ mod tests {
                 "u unfollow",
                 "U undo",
                 "tab switch",
+                "r reply",
+                "t share",
+                "h like",
                 "enter/o open link",
+                "n new post",
                 "R refresh",
                 "F following",
                 "q quit"
             ]
         );
         a.in_post = false;
+
+        // Own post shows d delete
+        a.items[0].author.did = "did:me".into();
+        assert!(a.hint_items().iter().any(|h| h == "d delete"));
+        a.items[0].author.did = "did:a0".into();
 
         // Reposts tab
         a.on_key(key(KeyCode::Tab), now);
@@ -3958,13 +3984,31 @@ mod tests {
                 "u unfollow",
                 "U undo",
                 "tab switch",
+                "r reply",
+                "t share",
+                "h like",
                 "enter/o open link",
                 "i open images",
+                "n new post",
                 "R refresh",
                 "F following",
                 "q quit"
             ]
         );
+
+        // Compose states
+        a.start_compose(None, None);
+        assert_eq!(a.hint_items(), ["enter post", "esc cancel"]);
+        a.start_compose(Some(a.selected().unwrap()), None);
+        assert_eq!(a.hint_items(), ["enter reply", "esc cancel"]);
+        a.start_compose(None, Some(a.selected().unwrap()));
+        assert_eq!(
+            a.hint_items(),
+            ["enter share (no comment: plain repost)", "esc cancel"]
+        );
+        a.composing = false;
+        a.reply_to = None;
+        a.quoting = None;
 
         // Follows browser (opened from the Reposts tab subject)
         let eff = a.on_key(key(KeyCode::Char('F')), now);
@@ -3975,6 +4019,41 @@ mod tests {
         assert_eq!(
             a.hint_items(),
             ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+        );
+
+        // posts mode (single-tab, with timeline and own post)
+        let mut p = FeedApp::new_posts(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            "did:me",
+            "me.test",
+            State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        p.follow_loading = false;
+        let mut own = item("own1", "");
+        own.author.did = "did:me".into();
+        p.items = vec![own];
+        assert_eq!(
+            p.hint_items(),
+            [
+                "↑ ↓ move",
+                "→ post",
+                "b block",
+                "f follow",
+                "k keep",
+                "u unfollow",
+                "U undo",
+                "d delete",
+                "r reply",
+                "t share",
+                "h like",
+                "enter/o open link",
+                "n new post",
+                "R refresh",
+                "F following",
+                "q quit"
+            ]
         );
 
         // review mode (single-tab, no timeline)

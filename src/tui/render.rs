@@ -13,7 +13,8 @@ use ratatui::text::{Line, Span};
 use super::detail::PLine;
 use super::feed::{FeedApp, Now, TabId};
 use crate::bsky::{self, FeedItem};
-use crate::termtext::{human_age, sanitize, truncate_width, width};
+use crate::termtext::{collapse_ws, human_age, sanitize, truncate_width, width};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A run of cells that should be a hyperlink.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,7 +307,11 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
     let th = &app.theme;
     buf.set_style(area, th.base());
     let mut links = Vec::new();
-    let rl = app.right_lines(now);
+    let rl = if app.composing {
+        Vec::new()
+    } else {
+        app.right_lines(now)
+    };
 
     buf.set_line(area.x, area.y, &app.tab_bar(&rl, now), area.width);
 
@@ -318,7 +323,12 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
             th.err_style(),
         )));
     }
-    if app.busy {
+    if app.busy && app.composing {
+        bottom.push(Line::from(span(
+            format!("{} posting…", app.spinner()),
+            th.base(),
+        )));
+    } else if app.busy {
         bottom.push(Line::from(span(
             format!("{} working…", app.spinner()),
             th.base(),
@@ -342,7 +352,7 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
                 bottom.push(Line::from(span(format!("  {label}"), Style::new())));
             }
         }
-    } else if !app.status.is_empty() {
+    } else if !app.status.is_empty() && !app.composing {
         bottom.push(Line::from(span(app.status.clone(), th.warn_style())));
     }
     for h in app.hint_lines() {
@@ -360,7 +370,9 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
             buf.set_line(area.x, area.y + y as u16, line, area.width);
         }
     };
-    if let Some(b) = &app.follows {
+    if app.composing {
+        draw_compose(app, buf, area, content_top, content_rows);
+    } else if let Some(b) = &app.follows {
         if b.accounts.is_empty() {
             if b.loading {
                 put(
@@ -490,6 +502,147 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
         }
     }
     links
+}
+
+/// Renders the single-line compose input with a visible cursor cell, horizontally
+/// windowed so the cursor stays inside `max_w` display columns.
+fn compose_input_line(app: &FeedApp, max_w: u16) -> Line<'static> {
+    let th = &app.theme;
+    let base = th.base();
+    let cur_style = |st: Style| {
+        if app.busy {
+            st
+        } else {
+            st.add_modifier(Modifier::REVERSED)
+        }
+    };
+    if app.input.value.is_empty() {
+        let dim = th.dim_style();
+        return if app.busy {
+            Line::from(span("What's up?", dim))
+        } else {
+            Line::from(vec![span("W", cur_style(dim)), span("hat's up?", dim)])
+        };
+    }
+
+    let avail = (max_w as usize).saturating_sub(4).max(1);
+    let mut cells: Vec<(&str, usize)> = app
+        .input
+        .value
+        .grapheme_indices(true)
+        .map(|(_, g)| (g, width(g)))
+        .collect();
+    let cur_idx = app
+        .input
+        .value
+        .grapheme_indices(true)
+        .position(|(i, _)| i == app.input.cursor)
+        .unwrap_or(cells.len());
+    if cur_idx == cells.len() {
+        cells.push((" ", 1));
+    }
+
+    // Keep the cursor cell visible by advancing `start` while width(start..=cur_idx) > avail.
+    let mut start = 0usize;
+    let mut span_w: usize = cells[..=cur_idx].iter().map(|(_, w)| *w).sum();
+    while start < cur_idx && span_w > avail {
+        span_w = span_w.saturating_sub(cells[start].1);
+        start += 1;
+    }
+    let mut end = start;
+    let mut used = 0usize;
+    while end < cells.len() {
+        let w = cells[end].1;
+        if end > cur_idx && used + w > avail {
+            break;
+        }
+        used += w;
+        end += 1;
+    }
+
+    let before: String = cells[start..cur_idx].iter().map(|(g, _)| *g).collect();
+    let cursor_g = cells[cur_idx].0;
+    let after: String = cells[cur_idx + 1..end].iter().map(|(g, _)| *g).collect();
+    let mut spans = Vec::new();
+    if !before.is_empty() {
+        spans.push(span(before, base));
+    }
+    spans.push(span(cursor_g, cur_style(base)));
+    if !after.is_empty() {
+        spans.push(span(after, base));
+    }
+    Line::from(spans)
+}
+
+/// The compose screen (`n` new post, `r` reply, `t` share/quote): context header,
+/// input box, and live 300-grapheme counter (errors and hints live in the footer).
+fn draw_compose(app: &FeedApp, buf: &mut Buffer, area: Rect, top: usize, rows: usize) {
+    let th = &app.theme;
+    let mut y = top;
+    let mut put = |buf: &mut Buffer, line: Line<'static>| {
+        if y < top + rows {
+            buf.set_line(area.x, area.y + y as u16, &line, area.width);
+        }
+        y += 1;
+    };
+    let quote_limit = (area.width as usize).saturating_sub(4);
+    let quoted = |text: &str| {
+        let q = collapse_ws(&sanitize(text));
+        if quote_limit > 10 {
+            truncate_width(&q, quote_limit)
+        } else {
+            q
+        }
+    };
+    if let Some(r) = &app.reply_to {
+        put(
+            buf,
+            Line::from(span(
+                format!("Reply to @{}", sanitize(&r.author.handle)),
+                th.heading_style(),
+            )),
+        );
+        put(
+            buf,
+            Line::from(span(format!("▎ {}", quoted(&r.post.text)), th.dim_style())),
+        );
+        put(buf, Line::default());
+    } else if let Some(q) = &app.quoting {
+        put(
+            buf,
+            Line::from(span(
+                format!("Share @{}'s post", sanitize(&q.author.handle)),
+                th.heading_style(),
+            )),
+        );
+        put(
+            buf,
+            Line::from(span(format!("▎ {}", quoted(&q.post.text)), th.dim_style())),
+        );
+        put(
+            buf,
+            Line::from(span(
+                "Add a comment to quote it, or leave it empty to repost as is.",
+                th.dim_style(),
+            )),
+        );
+        put(buf, Line::default());
+    } else {
+        put(buf, Line::from(span("New post", th.heading_style())));
+        put(buf, Line::default());
+    }
+
+    put(buf, compose_input_line(app, area.width));
+    put(buf, Line::default());
+
+    let n = app.input.grapheme_count();
+    let count = format!("{n}/{}", bsky::MAX_POST_GRAPHEMES);
+    let count_style = if n > bsky::MAX_POST_GRAPHEMES {
+        th.err_style()
+    } else {
+        th.dim_style()
+    };
+    put(buf, Line::from(span(count, count_style)));
 }
 
 /// Draws a panel line at (x, y), clipped to `max_w` columns, and records its hyperlinks.
@@ -708,9 +861,9 @@ mod tests {
             "",
             "",
             "",
-            "",
             "↑ ↓ move  → post  b block  f follow  k keep  u unfollow  U undo",
-            "tab switch  enter/o open link  R refresh  F following  q quit",
+            "tab switch  r reply  t share  h like  enter/o open link  n new post",
+            "R refresh  F following  q quit",
         ];
         for (i, want) in expected.iter().enumerate() {
             assert_eq!(rows[i], *want, "row {i}");
@@ -847,16 +1000,17 @@ mod tests {
         a.status = "checking for new posts…".into();
         let rows = draw(&a).0;
         assert_eq!(
-            &rows[20..],
+            &rows[19..],
             [
                 "error: refresh: boom",
                 "checking for new posts…",
                 "↑ ↓ move  → post  b block  f follow  k keep  u unfollow  U undo",
-                "tab switch  enter/o open link  R refresh  F following  q quit"
+                "tab switch  r reply  t share  h like  enter/o open link  n new post",
+                "R refresh  F following  q quit"
             ]
         );
         a.more_busy = true;
-        assert_eq!(draw(&a).0[21], "loading more…");
+        assert_eq!(draw(&a).0[20], "loading more…");
     }
 
     #[test]
@@ -1013,7 +1167,7 @@ mod tests {
             .position(|r| r.starts_with('▸'))
             .expect("selection visible");
         assert!(rows[selected].contains("User 12"));
-        assert!(links.iter().all(|l| l.y < 20 - 2));
+        assert!(links.iter().all(|l| l.y < 20 - a.hint_lines().len() as u16));
     }
 }
 
@@ -1966,5 +2120,211 @@ mod tab_and_review_tests {
         let (buf, lines, _) = draw_tb(&a);
         assert_eq!(lines[2], "All caught up — nothing new. (← to go back)");
         assert_eq!(buf[(0, 2)].style().fg, a.theme.ok);
+    }
+}
+
+#[cfg(test)]
+mod compose_and_posts_tests {
+    use super::*;
+    use crate::bsky::{Post, Profile};
+    use crate::tui::feed::{Msg, PostsSlot};
+    use crate::tui::theme::Theme;
+    use chrono::{Duration as Cd, TimeZone, Utc};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::Duration;
+
+    fn now() -> Now {
+        Now {
+            mono: std::time::Instant::now(),
+            wall: Utc.with_ymd_and_hms(2026, 11, 4, 12, 0, 0).unwrap(),
+        }
+    }
+
+    fn item(rkey: &str, did: &str, handle: &str, text: &str) -> FeedItem {
+        let mut it = FeedItem {
+            uri: format!("at://{did}/app.bsky.feed.post/{rkey}"),
+            author: Profile {
+                did: did.into(),
+                handle: handle.into(),
+                display_name: handle.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        it.post.text = text.into();
+        it.post.created_at = (now().wall - Cd::minutes(5)).to_rfc3339();
+        it
+    }
+
+    fn draw_tb(a: &FeedApp) -> (Buffer, Vec<String>) {
+        let backend = TestBackend::new(a.width, a.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                render(a, f.buffer_mut(), now());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let lines = buffer_text(&buf);
+        (buf, lines)
+    }
+
+    fn feed_app(w: u16, h: u16) -> FeedApp {
+        let mut a = FeedApp::new_feed(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.follow_loading = false;
+        a.loading = false;
+        a.on_msg(Msg::Resize(w, h), now());
+        a.items = vec![
+            item("p1", "did:alice", "alice.test", "hello\nworld \x1b[31m!"),
+            item("p2", "did:bob", "bob.test", "something to share"),
+        ];
+        a
+    }
+
+    #[test]
+    fn compose_new_post_placeholder_typing_overflow_and_posting_spinner() {
+        let mut a = feed_app(60, 16);
+        a.start_compose(None, None);
+        let (buf, lines) = draw_tb(&a);
+        assert_eq!(lines[0], "bskyban   Following   Reposts (0)");
+        assert_eq!(lines[2], "New post");
+        assert_eq!(lines[4], "What's up?");
+        assert!(
+            buf[(0, 4)]
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(buf[(1, 4)].style().fg, a.theme.dim);
+        assert_eq!(lines[6], "0/300");
+        assert_eq!(buf[(0, 6)].style().fg, a.theme.dim);
+        assert_eq!(lines[15], "enter post · esc cancel");
+
+        // Typing updates text, cursor position, and counter.
+        a.input.set_value("hello");
+        a.input.move_left();
+        let (buf, lines) = draw_tb(&a);
+        assert_eq!(lines[4], "hello");
+        assert!(
+            buf[(4, 4)]
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(lines[6], "5/300");
+
+        // Over 300 graphemes turns counter red (err_style).
+        a.input.set_value("a".repeat(301));
+        let (buf, lines) = draw_tb(&a);
+        assert_eq!(lines[6], "301/300");
+        assert_eq!(buf[(0, 6)].style().fg, a.theme.error);
+        assert!(
+            lines[4].chars().count() <= 60,
+            "long input windows horizontally: {}",
+            lines[4]
+        );
+
+        // Busy while composing shows posting spinner, suppresses status, and omits [pct%].
+        a.input.set_value("hi");
+        a.status = "hidden while composing".into();
+        a.busy = true;
+        a.spin_frame = 1;
+        a.in_post = true;
+        let (_, lines) = draw_tb(&a);
+        assert_eq!(lines[0], "bskyban   Following   Reposts (0)");
+        assert_eq!(lines[14], "⣽ posting…");
+        assert!(!lines.iter().any(|l| l.contains("hidden while composing")));
+    }
+
+    #[test]
+    fn compose_reply_and_share_headers_sanitization_and_hints() {
+        let mut a = feed_app(80, 18);
+        let reply_target = a.items[0].clone();
+        a.start_compose(Some(reply_target), None);
+        let (_, lines) = draw_tb(&a);
+        assert_eq!(lines[2], "Reply to @alice.test");
+        assert_eq!(lines[3], "▎ hello world !");
+        assert_eq!(lines[5], "What's up?");
+        assert_eq!(lines[7], "0/300");
+        assert_eq!(lines[17], "enter reply · esc cancel");
+
+        let share_target = a.items[1].clone();
+        a.start_compose(None, Some(share_target));
+        let (_, lines) = draw_tb(&a);
+        assert_eq!(lines[2], "Share @bob.test's post");
+        assert_eq!(lines[3], "▎ something to share");
+        assert_eq!(
+            lines[4],
+            "Add a comment to quote it, or leave it empty to repost as is."
+        );
+        assert_eq!(lines[6], "What's up?");
+        assert_eq!(lines[8], "0/300");
+        assert_eq!(
+            lines[17],
+            "enter share (no comment: plain repost) · esc cancel"
+        );
+    }
+
+    #[test]
+    fn posts_single_tab_view_header_refresh_indicator_and_own_delete_hint() {
+        let mut a = FeedApp::new_posts(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.follow_loading = false;
+        a.on_msg(Msg::Resize(120, 18), now());
+        a.items = vec![item("own1", "did:me", "me.test", "my own post")];
+
+        let (_, lines) = draw_tb(&a);
+        assert_eq!(lines[0], "bskyban posts");
+        let hints = a.hint_lines().join(" ");
+        for want in [
+            "d delete",
+            "r reply",
+            "t share",
+            "h like",
+            "n new post",
+            "R refresh",
+        ] {
+            assert!(hints.contains(want), "missing {want:?} in {hints}");
+        }
+        assert!(!hints.contains("tab switch"), "{hints}");
+
+        // Refresh indicator appears on single-tab header.
+        a.new_posts = vec![
+            item("n1", "did:me", "me.test", "new 1"),
+            item("n2", "did:me", "me.test", "new 2"),
+        ];
+        assert_eq!(draw_tb(&a).1[0], "bskyban posts (+2 new)");
+        a.new_posts.clear();
+
+        // Scrollable detail view shows [pct%] on single-tab header.
+        a.in_post = true;
+        a.posts.insert(
+            "did:me".into(),
+            PostsSlot::Loaded(
+                (0..12)
+                    .map(|i| Post {
+                        text: format!("own recent {i}"),
+                        created_at: (now().wall - Cd::hours(i + 1)).to_rfc3339(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        );
+        assert_eq!(draw_tb(&a).1[0], "bskyban posts   [0%]");
     }
 }
