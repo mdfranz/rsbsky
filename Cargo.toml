@@ -25,6 +25,7 @@ serde_json = "1.0.158"
 thiserror = "2.0.28"
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
 tracing = "0.1.45"
+unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 
 [dev-dependencies]

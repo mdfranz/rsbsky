@@ -142,7 +142,7 @@ impl Client {
         self.send(nsid, req).await
     }
 
-    pub(crate) async fn post<T: DeserializeOwned>(
+    pub(crate) async fn post_json<T: DeserializeOwned>(
         &self,
         nsid: &str,
         body: &serde_json::Value,

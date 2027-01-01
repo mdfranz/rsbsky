@@ -417,3 +417,357 @@ async fn recent_posts_error_is_reported_like_other_api_errors() {
         "app.bsky.feed.getAuthorFeed: Requester is blocked (BlockedActor)"
     );
 }
+
+#[tokio::test]
+async fn post_and_post_with_send_expected_create_record_payloads() {
+    use rsbsky::bsky::{POST_COLLECTION, PostOptions, PostRef, ReplyRef};
+
+    let server = MockServer::start().await;
+    let c = logged_in(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.createRecord"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"uri": "at://did:me/app.bsky.feed.post/new1"})),
+        )
+        .mount(&server)
+        .await;
+
+    let text = "héllo https://example.com/a,";
+    let uri = c.post(text, None).await.unwrap();
+    assert_eq!(uri, "at://did:me/app.bsky.feed.post/new1");
+
+    let reply = ReplyRef {
+        root: PostRef {
+            uri: "at://did:r/app.bsky.feed.post/1".into(),
+            cid: "cid-root".into(),
+        },
+        parent: PostRef {
+            uri: "at://did:p/app.bsky.feed.post/2".into(),
+            cid: "cid-parent".into(),
+        },
+    };
+    let quote = PostRef {
+        uri: "at://did:q/app.bsky.feed.post/3".into(),
+        cid: "cid-quote".into(),
+    };
+    c.post("answer", Some(reply.clone())).await.unwrap();
+    c.post_with(
+        "comment",
+        PostOptions {
+            reply: None,
+            quote: Some(quote.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    c.post_with(
+        "both",
+        PostOptions {
+            reply: Some(reply.clone()),
+            quote: Some(quote.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let bodies: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("createRecord"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 4);
+
+    // 1. Plain post with UTF-8 link facet.
+    assert_eq!(bodies[0]["repo"], "did:me");
+    assert_eq!(bodies[0]["collection"], POST_COLLECTION);
+    assert_eq!(bodies[0]["record"]["$type"], POST_COLLECTION);
+    assert_eq!(bodies[0]["record"]["text"], text);
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(bodies[0]["record"]["createdAt"].as_str().unwrap())
+            .is_ok()
+    );
+    let facet = &bodies[0]["record"]["facets"][0];
+    let s = facet["index"]["byteStart"].as_u64().unwrap() as usize;
+    let e = facet["index"]["byteEnd"].as_u64().unwrap() as usize;
+    assert_eq!(&text[s..e], "https://example.com/a");
+    assert_eq!(facet["features"][0]["uri"], "https://example.com/a");
+
+    // 2. Reply post omits facets and embed.
+    assert!(bodies[1]["record"].get("facets").is_none());
+    assert!(bodies[1]["record"].get("embed").is_none());
+    assert_eq!(bodies[1]["record"]["reply"], json!(reply));
+
+    // 3. Quote post omits reply and sets record embed.
+    assert!(bodies[2]["record"].get("reply").is_none());
+    assert_eq!(
+        bodies[2]["record"]["embed"],
+        json!({"$type": "app.bsky.embed.record", "record": quote})
+    );
+
+    // 4. Reply + quote combined.
+    assert_eq!(bodies[3]["record"]["reply"], json!(reply));
+    assert_eq!(
+        bodies[3]["record"]["embed"],
+        json!({"$type": "app.bsky.embed.record", "record": quote})
+    );
+
+    // Error propagation.
+    let err_server = MockServer::start().await;
+    let c = logged_in(&err_server).await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.createRecord"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error": "InvalidRequest", "message": "bad record"})),
+        )
+        .mount(&err_server)
+        .await;
+    let err = c.post("hi", None).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "com.atproto.repo.createRecord: bad record (InvalidRequest)"
+    );
+}
+
+#[tokio::test]
+async fn repost_like_unlike_and_delete_post_records() {
+    use rsbsky::bsky::{LIKE_COLLECTION, POST_COLLECTION, PostRef, REPOST_COLLECTION};
+
+    let server = MockServer::start().await;
+    let c = logged_in(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.createRecord"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"uri": "at://did:me/collection/rk1"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.deleteRecord"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+
+    let target = PostRef {
+        uri: "at://did:x/app.bsky.feed.post/p1".into(),
+        cid: "cid-p1".into(),
+    };
+    assert_eq!(
+        c.repost(&target).await.unwrap(),
+        "at://did:me/collection/rk1"
+    );
+    assert_eq!(c.like(&target).await.unwrap(), "at://did:me/collection/rk1");
+    c.unlike("at://did:me/app.bsky.feed.like/l1").await.unwrap();
+    c.delete_post("at://did:me/app.bsky.feed.post/p9")
+        .await
+        .unwrap();
+
+    // Bad URIs fail before sending any HTTP request.
+    assert!(
+        c.unlike("not-a-uri")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("bad record uri")
+    );
+    assert!(
+        c.delete_post("not-a-uri")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("bad record uri")
+    );
+
+    let writes: Vec<(String, serde_json::Value)> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| !r.url.path().ends_with("createSession"))
+        .map(|r| {
+            (
+                r.url.path().rsplit('.').next().unwrap().to_string(),
+                serde_json::from_slice(&r.body).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(writes.len(), 4);
+
+    assert_eq!(writes[0].0, "createRecord");
+    assert_eq!(writes[0].1["collection"], REPOST_COLLECTION);
+    assert_eq!(writes[0].1["record"]["$type"], REPOST_COLLECTION);
+    assert_eq!(writes[0].1["record"]["subject"], json!(target));
+
+    assert_eq!(writes[1].0, "createRecord");
+    assert_eq!(writes[1].1["collection"], LIKE_COLLECTION);
+    assert_eq!(writes[1].1["record"]["$type"], LIKE_COLLECTION);
+    assert_eq!(writes[1].1["record"]["subject"], json!(target));
+
+    assert_eq!(writes[2].0, "deleteRecord");
+    assert_eq!(
+        writes[2].1,
+        json!({"repo": "did:me", "collection": LIKE_COLLECTION, "rkey": "l1"})
+    );
+
+    assert_eq!(writes[3].0, "deleteRecord");
+    assert_eq!(
+        writes[3].1,
+        json!({"repo": "did:me", "collection": POST_COLLECTION, "rkey": "p9"})
+    );
+
+    // Error propagation.
+    let err_server = MockServer::start().await;
+    let c = logged_in(&err_server).await;
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.repo.deleteRecord"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"error": "InternalServerError", "message": "boom"})),
+        )
+        .mount(&err_server)
+        .await;
+    assert!(
+        c.delete_post("at://did:me/app.bsky.feed.post/p9")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("InternalServerError")
+    );
+}
+
+#[tokio::test]
+async fn get_post_returns_ref_and_like_or_not_found() {
+    use rsbsky::bsky::PostRef;
+
+    let server = MockServer::start().await;
+    let c = logged_in(&server).await;
+    let target_uri = "at://did:x/app.bsky.feed.post/p1";
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .and(query_param("uris", target_uri))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "posts": [{
+                "uri": target_uri,
+                "cid": "cid-p1",
+                "viewer": {"like": "at://did:me/app.bsky.feed.like/l1"}
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let (r, like) = c.get_post(target_uri).await.unwrap();
+    assert_eq!(
+        r,
+        PostRef {
+            uri: target_uri.into(),
+            cid: "cid-p1".into(),
+        }
+    );
+    assert_eq!(like, "at://did:me/app.bsky.feed.like/l1");
+
+    // Empty posts array maps to "post not found".
+    let missing_server = MockServer::start().await;
+    let c = logged_in(&missing_server).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"posts": []})))
+        .mount(&missing_server)
+        .await;
+    assert_eq!(
+        c.get_post(target_uri).await.unwrap_err().to_string(),
+        "post not found"
+    );
+
+    // API error propagation.
+    let err_server = MockServer::start().await;
+    let c = logged_in(&err_server).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getPosts"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_json(json!({"error": "UpstreamFailure", "message": "down"})),
+        )
+        .mount(&err_server)
+        .await;
+    assert_eq!(
+        c.get_post(target_uri).await.unwrap_err().to_string(),
+        "app.bsky.feed.getPosts: down (UpstreamFailure)"
+    );
+}
+
+#[tokio::test]
+async fn get_own_posts_fetches_author_feed_and_skips_reposts() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .and(query_param("actor", "did:me"))
+        .and(query_param("limit", "50"))
+        .and(query_param("filter", "posts_with_replies"))
+        .and(query_param("cursor", "c1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cursor": "c2",
+            "feed": [
+                {
+                    "post": {
+                        "uri": "at://did:me/app.bsky.feed.post/1",
+                        "cid": "cid1",
+                        "author": {"did": "did:me", "handle": "me.test"},
+                        "record": {"text": "my post", "createdAt": "2026-01-01T00:00:00Z"},
+                        "viewer": {
+                            "like": "at://did:me/app.bsky.feed.like/l1",
+                            "repost": "at://did:me/app.bsky.feed.repost/r1"
+                        }
+                    }
+                },
+                repost("other.test", "2"),
+                {
+                    "post": {
+                        "uri": "at://did:me/app.bsky.feed.post/3",
+                        "cid": "cid3",
+                        "author": {"did": "did:me", "handle": "me.test"},
+                        "record": {
+                            "text": "my reply",
+                            "createdAt": "2026-01-01T00:01:00Z",
+                            "reply": {
+                                "root": {"uri": "at://did:r/app.bsky.feed.post/0", "cid": "c0"},
+                                "parent": {"uri": "at://did:r/app.bsky.feed.post/0", "cid": "c0"}
+                            }
+                        }
+                    }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (items, next) = c.get_own_posts("c1", 50).await.unwrap();
+    assert_eq!(next, "c2");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].uri, "at://did:me/app.bsky.feed.post/1");
+    assert_eq!(items[0].like, "at://did:me/app.bsky.feed.like/l1");
+    assert_eq!(items[0].repost, "at://did:me/app.bsky.feed.repost/r1");
+    assert_eq!(items[1].uri, "at://did:me/app.bsky.feed.post/3");
+    assert!(items[1].post.reply);
+
+    // API error propagation.
+    let err_server = MockServer::start().await;
+    let c = logged_in(&err_server).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"error": "InternalServerError", "message": "oops"})),
+        )
+        .mount(&err_server)
+        .await;
+    assert_eq!(
+        c.get_own_posts("", 50).await.unwrap_err().to_string(),
+        "app.bsky.feed.getAuthorFeed: oops (InternalServerError)"
+    );
+}

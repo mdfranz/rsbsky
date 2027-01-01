@@ -1,6 +1,6 @@
 //! Timeline and author-feed requests, and the `feedViewPost` model.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::client::{Client, Error};
@@ -49,6 +49,8 @@ struct PostView {
 struct PostViewer {
     #[serde(deserialize_with = "nz")]
     like: String,
+    #[serde(deserialize_with = "nz")]
+    repost: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -100,7 +102,7 @@ struct Reason {
 }
 
 /// A strong reference to a post: AT URI plus content hash.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PostRef {
     #[serde(deserialize_with = "nz")]
@@ -109,13 +111,14 @@ pub struct PostRef {
     pub cid: String,
 }
 
-#[derive(Deserialize, Default)]
+/// Thread root and parent references required when creating a reply record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-struct ReplyRef {
+pub struct ReplyRef {
     #[serde(deserialize_with = "nz")]
-    root: PostRef,
+    pub root: PostRef,
     #[serde(deserialize_with = "nz")]
-    parent: PostRef,
+    pub parent: PostRef,
 }
 
 /// A post's engagement counts as the server reported them.
@@ -142,12 +145,45 @@ pub struct FeedItem {
     pub parent: PostRef,
     /// AT URI of your like of this post, if you liked it.
     pub like: String,
+    /// AT URI of your repost of this post, if you reposted it.
+    pub repost: String,
     /// When `by` reposted it (RFC 3339).
     pub reposted_at: String,
     pub stats: PostStats,
 }
 
 impl FeedItem {
+    /// The post's URI and CID, which is what a like, repost, or quote points at.
+    pub fn ref_(&self) -> PostRef {
+        PostRef {
+            uri: self.uri.clone(),
+            cid: self.cid.clone(),
+        }
+    }
+
+    /// The reply reference for answering this post.
+    pub fn reply_to(&self) -> ReplyRef {
+        let parent = self.ref_();
+        let root = if self.root.uri.is_empty() {
+            parent.clone()
+        } else {
+            self.root.clone()
+        };
+        ReplyRef { root, parent }
+    }
+
+    /// The post's bsky.app address, using the author's handle when known.
+    pub fn post_url(&self) -> String {
+        if self.author.handle.is_empty() {
+            return super::post_url(&self.uri);
+        }
+        format!(
+            "{}/post/{}",
+            super::profile_url(&self.author.handle),
+            super::rkey(&self.uri)
+        )
+    }
+
     /// Identifies a timeline entry: the same post can appear once per reposter.
     pub fn key(&self) -> String {
         format!("{}|{}", self.uri, self.by)
@@ -210,6 +246,7 @@ impl FeedEntry {
             root: refs.root,
             parent: refs.parent,
             like: p.viewer.like.clone(),
+            repost: p.viewer.repost.clone(),
             reposted_at: String::new(),
             stats: PostStats {
                 likes: p.like_count,
@@ -277,6 +314,30 @@ impl Client {
         Ok((items, next))
     }
 
+    /// One page of your own posts and replies (not your reposts of other people's posts),
+    /// newest first, plus the cursor for the next page.
+    pub async fn get_own_posts(
+        &self,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<(Vec<FeedItem>, String), Error> {
+        let mut q = vec![
+            ("actor", self.did.clone()),
+            ("limit", limit.to_string()),
+            ("filter", "posts_with_replies".to_string()),
+        ];
+        if !cursor.is_empty() {
+            q.push(("cursor", cursor.to_string()));
+        }
+        let (entries, next) = self.feed_page("app.bsky.feed.getAuthorFeed", &q).await?;
+        let items = entries
+            .iter()
+            .filter(|e| !e.is_repost())
+            .map(FeedEntry::item)
+            .collect();
+        Ok((items, next))
+    }
+
     /// Scans up to `pages` pages (100 items each, at least one) of your home timeline,
     /// newest first, and returns the reposts in it.
     pub async fn get_timeline_reposts(&self, pages: usize) -> Result<Vec<Repost>, Error> {
@@ -304,5 +365,44 @@ impl Client {
             cursor = next;
         }
         Ok(reposts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_item_ref_reply_to_and_post_url() {
+        let mut it = FeedItem {
+            uri: "at://did:plc:x/app.bsky.feed.post/3k".into(),
+            cid: "cid-parent".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            it.ref_(),
+            PostRef {
+                uri: "at://did:plc:x/app.bsky.feed.post/3k".into(),
+                cid: "cid-parent".into(),
+            }
+        );
+        // Top-level post uses itself as both root and parent.
+        let r = it.reply_to();
+        assert_eq!(r.root, it.ref_());
+        assert_eq!(r.parent, it.ref_());
+
+        // Reply preserves the existing thread root.
+        let root = PostRef {
+            uri: "at://did:plc:r/app.bsky.feed.post/1".into(),
+            cid: "cid-root".into(),
+        };
+        it.root = root.clone();
+        let r = it.reply_to();
+        assert_eq!(r.root, root);
+        assert_eq!(r.parent, it.ref_());
+
+        assert_eq!(it.post_url(), "https://bsky.app/profile/did:plc:x/post/3k");
+        it.author.handle = "a.example".into();
+        assert_eq!(it.post_url(), "https://bsky.app/profile/a.example/post/3k");
     }
 }
