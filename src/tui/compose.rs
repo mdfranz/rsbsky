@@ -387,7 +387,7 @@ impl FeedApp {
         if let Some(err) = &msg.err {
             ev.error = err.clone();
             self.err = Some(err.clone());
-            self.quitting = false; // keep composing and preserve the draft text
+            self.cancel_quit(); // keep composing and preserve the draft text
             return vec![Effect::Audit(Box::new(ev))];
         }
         if msg.repost
@@ -450,7 +450,7 @@ impl FeedApp {
         if let Some(err) = &msg.err {
             ev.error = err.clone();
             self.err = Some(err.clone());
-            self.quitting = false;
+            self.cancel_quit();
             return vec![Effect::Audit(Box::new(ev))];
         }
         let set_like = |x: &mut FeedItem| {
@@ -520,6 +520,7 @@ impl FeedApp {
         }
         self.busy = true;
         self.err = None;
+        self.clear_status();
         vec![Effect::DeletePost(Box::new(it))]
     }
 
@@ -540,7 +541,7 @@ impl FeedApp {
         if let Some(err) = &msg.err {
             ev.error = err.clone();
             self.err = Some(err.clone());
-            self.quitting = false;
+            self.cancel_quit();
             return vec![Effect::Audit(Box::new(ev))];
         }
         let removed_before = self

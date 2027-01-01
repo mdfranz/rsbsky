@@ -563,6 +563,16 @@ impl FeedApp {
         self.status_at = None;
     }
 
+    /// Cancels a deferred quit after an action fails, clearing the quitting status message.
+    pub(super) fn cancel_quit(&mut self) {
+        if self.quitting {
+            self.quitting = false;
+            if self.status == "finishing action before quitting…" {
+                self.clear_status();
+            }
+        }
+    }
+
     fn status_lifetime(&self) -> Duration {
         if self.motion {
             STATUS_DIM_AFTER + STATUS_CLEAR_AFTER
@@ -1647,6 +1657,9 @@ impl FeedApp {
                     return Vec::new(); // stale: superseded or already answered
                 }
                 self.page_req = None;
+                if self.follow_loading && self.status == "still loading the timeline" {
+                    self.clear_status();
+                }
                 self.follow_loading = false;
                 self.more_busy = false;
                 match result {
@@ -5126,5 +5139,165 @@ mod tests {
             assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
             assert_eq!(a.like_pulse_color(&target.uri, t0), None);
         }
+    }
+
+    #[test]
+    fn page_load_clears_still_loading_status_only() {
+        let t0 = Now::current();
+
+        // Ok page load clears "still loading the timeline".
+        let mut a = app();
+        let eff = a.start();
+        let Effect::LoadPage { id, .. } = eff[0].clone() else {
+            panic!()
+        };
+        a.on_key(key(KeyCode::Char('R')), t0);
+        assert_eq!(a.status, "still loading the timeline");
+        a.on_msg(
+            Msg::Page {
+                id,
+                result: Ok((vec![item("p0", "")], String::new())),
+            },
+            t0,
+        );
+        assert!(!a.follow_loading);
+        assert!(a.status.is_empty());
+
+        // Err page load also clears "still loading the timeline".
+        let mut b = app();
+        let eff = b.start();
+        let Effect::LoadPage { id, .. } = eff[0].clone() else {
+            panic!()
+        };
+        b.on_key(key(KeyCode::Char('R')), t0);
+        assert_eq!(b.status, "still loading the timeline");
+        b.on_msg(
+            Msg::Page {
+                id,
+                result: Err("page boom".into()),
+            },
+            t0,
+        );
+        assert!(!b.follow_loading);
+        assert!(b.status.is_empty());
+        assert_eq!(b.err.as_deref(), Some("page boom"));
+
+        // Unrelated status is preserved when page finishes loading.
+        let mut c = app();
+        let eff = c.start();
+        let Effect::LoadPage { id, .. } = eff[0].clone() else {
+            panic!()
+        };
+        c.set_sticky_status("something else");
+        c.on_msg(
+            Msg::Page {
+                id,
+                result: Ok((vec![item("p0", "")], String::new())),
+            },
+            t0,
+        );
+        assert!(!c.follow_loading);
+        assert_eq!(c.status, "something else");
+    }
+
+    #[test]
+    fn failed_actions_clear_quitting_status_and_delete_confirm() {
+        let t0 = Now::current();
+
+        // Act failure
+        let mut a = loaded(1);
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Act(Box::new(ActMsg {
+                undo: UndoEntry {
+                    tab: TabId::Following,
+                    idx: 0,
+                    profile: a.items[0].author.clone(),
+                    decision: crate::store::KEPT.into(),
+                    record: String::new(),
+                    prev: None,
+                },
+                is_undo: false,
+                is_unfollow: false,
+                new_uri: String::new(),
+                lifted: false,
+                err: Some("act boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("act boom"));
+
+        // Posted failure
+        let mut a = loaded(1);
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Posted(Box::new(PostedMsg {
+                text: "draft".into(),
+                uri: String::new(),
+                reply: None,
+                quote: None,
+                repost: false,
+                err: Some("post boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("post boom"));
+
+        // Liked failure
+        let mut a = loaded(1);
+        let target = a.items[0].clone();
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: target,
+                like: String::new(),
+                unlike: false,
+                err: Some("like boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("like boom"));
+
+        // Deleted failure (with q pressed while busy)
+        let mut a = loaded(1);
+        a.items[0].author.did = "did:me".into();
+        let own = a.items[0].clone();
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Deleted(Box::new(DeletedMsg {
+                item: own.clone(),
+                err: Some("delete boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("delete boom"));
+
+        // Confirming `d` clears the confirmation prompt before the request runs.
+        a.on_key(key(KeyCode::Char('d')), t0);
+        assert_eq!(a.status, "Press d again to delete this post.");
+        let eff = a.on_key(key(KeyCode::Char('d')), t0);
+        assert!(matches!(eff.as_slice(), [Effect::DeletePost(_)]));
+        assert!(a.status.is_empty());
+        a.on_msg(
+            Msg::Deleted(Box::new(DeletedMsg {
+                item: own,
+                err: Some("delete boom 2".into()),
+            })),
+            t0,
+        );
+        assert!(a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("delete boom 2"));
     }
 }

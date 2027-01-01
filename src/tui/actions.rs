@@ -373,7 +373,7 @@ impl FeedApp {
                 self.invalidate_profile(&did);
             }
             effects.push(self.audit_effect(self.audit_event(&msg)));
-            self.quitting = false; // show the failure before allowing another quit
+            self.cancel_quit(); // show the failure before allowing another quit
             return effects;
         }
         let saved = if msg.is_unfollow {
