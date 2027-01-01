@@ -55,7 +55,12 @@ def timeline(n_first=50, n_second=10):
             else:
                 out.append(entry("%s%d" % (prefix, i), who, "日本語 post number %s%d with some words to wrap around the line" % (prefix, i)))
         return out
-    return [tl(mk("a", n_first), limit="50", next="p2"), tl(mk("b", n_second), cursor="p2", limit="50")]
+    return [
+        tl(mk("a", n_first), limit="100", next="p2"),
+        tl(mk("a", n_first), limit="50", next="p2"),
+        tl(mk("b", n_second), cursor="p2", limit="100"),
+        tl(mk("b", n_second), cursor="p2", limit="50"),
+    ]
 
 
 def detail_routes():
@@ -132,7 +137,7 @@ def main():
     check("End jumps to the last loaded post and pages in more", wait_for(lambda: "b9" in screen() or "reposted b" in screen() or "post number b" in screen(), 8), screen())
     reqs = [r for r in e.pds.trace if r["path"].endswith("getTimeline")]
     check("second page was requested with the cursor", any(r["query"].get("cursor") == ["p2"] for r in reqs), reqs)
-    check("every request used limit=50 and the bearer token", all(r["query"].get("limit") == ["50"] and r["auth"] == "Bearer TOKEN" for r in reqs), reqs)
+    check("every request used limit=100 or 50 and the bearer token", all(r["query"].get("limit") in (["100"], ["50"]) and r["auth"] == "Bearer TOKEN" for r in reqs), reqs)
     check("no mutations were sent", all(r["method"] == "GET" or r["path"].endswith("createSession") for r in e.pds.trace))
     tmux("send-keys", "-t", "t", "q")
     check("q quits and the shell prompt is back", wait_for(lambda: "EXIT=0" in screen()), screen())
@@ -289,12 +294,12 @@ def main():
     prof_reqs = [r for r in reqs if r["path"].endswith("getProfile")]
     feed_reqs = [r for r in reqs if r["path"].endswith("getAuthorFeed")]
     check("profile requested for this and the next author", sorted(r["query"]["actor"][0] for r in prof_reqs) == ["did:u0", "did:u1"], prof_reqs)
-    check("recent posts use posts_with_replies, limit 5", feed_reqs and all(r["query"].get("filter") == ["posts_with_replies"] and r["query"].get("limit") == ["5"] for r in feed_reqs), feed_reqs)
+    check("recent posts use posts_with_replies, limit 25", feed_reqs and all(r["query"].get("filter") == ["posts_with_replies"] and r["query"].get("limit") == ["25"] for r in feed_reqs), feed_reqs)
     check("detail browsing only reads", all(r["method"] == "GET" or r["path"].endswith("createSession") for r in reqs))
-    tmux("send-keys", "-t", "t", "Down")
-    check("Down shows the next post", wait_for(lambda: "2 of 50" in screen()), screen())
-    tmux("send-keys", "-t", "t", "Up")
-    check("Up goes back", wait_for(lambda: "1 of 50" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Right")
+    check("Right shows the next post", wait_for(lambda: "2 of 50" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Left")
+    check("Left goes back", wait_for(lambda: "1 of 50" in screen()), screen())
     tmux("send-keys", "-t", "t", "PageDown", "PageUp")
     time.sleep(0.3)
     check("page keys scroll without breaking the layout", "This post" in screen() or "Recent posts" in screen(), screen())
@@ -322,7 +327,7 @@ def main():
 
     # image links: a post with images opens every one
     img_entry = entry("img0", prof("did:u0", "user0.test", "User Zero"), "pics", embed=IMG_EMBED, view=IMG_VIEW)
-    e = Env([tl([img_entry], limit="50")] + detail_routes(), {"BROWSER": browser})
+    e = Env([tl([img_entry], limit="100"), tl([img_entry], limit="50")] + detail_routes(), {"BROWSER": browser})
     open(log, "w").close()
     start(e, binp, w=120, h=32)
     wait_for(lambda: "pics" in screen())
@@ -333,7 +338,7 @@ def main():
     tmux("send-keys", "-t", "t", "q")
     e.close()
     # a missing launcher is an error, not a crash
-    e = Env([tl([img_entry], limit="50")] + detail_routes(), {"BROWSER": "/nonexistent/browser"})
+    e = Env([tl([img_entry], limit="100"), tl([img_entry], limit="50")] + detail_routes(), {"BROWSER": "/nonexistent/browser"})
     start(e, binp, w=120, h=32)
     wait_for(lambda: "pics" in screen())
     tmux("send-keys", "-t", "t", "i")
@@ -349,7 +354,10 @@ def main():
         u0 = prof("did:u0", "user0.test", "User Zero")
         u1 = prof("did:u1", "user1.test", "User One", following="at://did:me/app.bsky.graph.follow/f1")
         u2 = prof("did:u2", "user2.test", "User Two")
-        return [tl([entry("p0", u0, "stranger post"), entry("p1", u1, "friend post"), entry("p2", u2, "other post")], limit="50")]
+        return [
+            tl([entry("p0", u0, "stranger post"), entry("p1", u1, "friend post"), entry("p2", u2, "other post")], limit="100"),
+            tl([entry("p0", u0, "stranger post"), entry("p1", u1, "friend post"), entry("p2", u2, "other post")], limit="50"),
+        ]
 
     def reads(e):
         st = json.load(open(e.tmp + "/state.json")) if os.path.exists(e.tmp + "/state.json") else None

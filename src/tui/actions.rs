@@ -9,7 +9,7 @@
 
 use ratatui::style::Style;
 
-use super::feed::{Effect, FeedApp, ProfileSlot};
+use super::feed::{Effect, FeedApp, Mode, ProfileSlot, TabId};
 use crate::app::{create_for, delete_for, is_remote, viewer_uri};
 use crate::bsky::{Client, Profile};
 use crate::store::{self, AuditEvent, Entry, Snapshot};
@@ -17,7 +17,9 @@ use crate::store::{self, AuditEvent, Entry, Snapshot};
 /// What is needed to undo (or describe) one decision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UndoEntry {
-    /// Timeline index the decision was made on.
+    /// Tab the decision was made on.
+    pub tab: TabId,
+    /// List index (timeline or candidate queue) the decision was made on.
     pub idx: usize,
     pub profile: Profile,
     pub decision: String,
@@ -49,6 +51,7 @@ impl ActRequest {
                 store::BLOCKED => "block",
                 store::FOLLOWED => "follow",
                 store::KEPT => "keep",
+                store::SKIPPED => "skip",
                 _ => "decide",
             },
             ActRequest::Undo(_) => "undo",
@@ -230,7 +233,7 @@ impl FeedApp {
     }
 
     /// Applies `decision` to `p`, unless that is already recorded.
-    fn decide_key(&mut self, p: Profile, decision: &str) -> Vec<Effect> {
+    pub(super) fn decide_key(&mut self, p: Profile, decision: &str) -> Vec<Effect> {
         if self
             .state
             .entries
@@ -268,8 +271,15 @@ impl FeedApp {
                 known = viewer_uri(fp, prev_decision).to_string();
             }
         }
+        let tab = self.active();
+        let idx = if tab == TabId::Candidates {
+            self.idx
+        } else {
+            self.cur
+        };
         let entry = UndoEntry {
-            idx: self.cur,
+            tab,
+            idx,
             profile: p,
             decision: decision.into(),
             record: String::new(),
@@ -298,8 +308,15 @@ impl FeedApp {
         if record.is_empty() && self.state.decision(&p.did) == store::FOLLOWED {
             record = self.records.get(&p.did).cloned().unwrap_or_default();
         }
+        let tab = self.active();
+        let idx = if tab == TabId::Candidates {
+            self.idx
+        } else {
+            self.cur
+        };
         let entry = UndoEntry {
-            idx: self.cur,
+            tab,
+            idx,
             profile: p,
             decision: store::FOLLOWED.into(),
             record,
@@ -310,12 +327,14 @@ impl FeedApp {
         vec![Effect::Act(Box::new(ActRequest::Unfollow(entry)))]
     }
 
-    /// `U`: reverts the latest decision.
+    /// `U`: reverts the latest decision made on the current tab.
     pub(super) fn undo_key(&mut self) -> Vec<Effect> {
-        let Some(e) = self.history.pop() else {
+        let active = self.active();
+        let Some(at) = self.history.iter().rposition(|h| h.tab == active) else {
             self.status = "nothing to undo".into();
             return Vec::new();
         };
+        let e = self.history.remove(at);
         self.start_busy();
         vec![Effect::Act(Box::new(ActRequest::Undo(e)))]
     }
@@ -379,6 +398,9 @@ impl FeedApp {
         if msg.is_unfollow {
             self.records.remove(&did);
             self.history.retain(|h| h.profile.did != did);
+            for p in self.list.iter_mut().filter(|p| p.did == did) {
+                p.viewer.following.clear();
+            }
             for it in self.items.iter_mut().filter(|it| it.author.did == did) {
                 it.author.viewer.following.clear();
             }
@@ -402,6 +424,9 @@ impl FeedApp {
                     h.record = msg.new_uri.clone();
                 }
             }
+            if e.tab == TabId::Candidates && self.active() == TabId::Candidates {
+                self.idx = e.idx;
+            }
             self.status = format!("undid {} for @{}", e.decision, e.profile.handle);
         } else {
             self.records.remove(&did);
@@ -411,6 +436,10 @@ impl FeedApp {
             let mut done = e.clone();
             done.record = msg.new_uri.clone();
             self.history.push(done);
+            if e.tab == TabId::Candidates && self.active() == TabId::Candidates {
+                self.idx = e.idx + 1;
+                self.scroll = 0;
+            }
             self.status = format!("{} @{}", e.decision, e.profile.handle);
         }
         self.err = None;
@@ -429,8 +458,24 @@ impl FeedApp {
         Effect::Audit(Box::new(ev))
     }
 
+    fn source(&self, tab: TabId) -> &'static str {
+        match (tab, self.mode) {
+            (TabId::Following, _) => "tui:following",
+            (TabId::Candidates, Mode::Review) => "tui:review",
+            (TabId::Candidates, Mode::Feed) => "tui:reposts",
+        }
+    }
+
     /// Who reposted the account into your timeline, when that is how it got here.
     fn via(&self, e: &UndoEntry) -> String {
+        if e.tab == TabId::Candidates {
+            return self
+                .ctxs
+                .as_ref()
+                .and_then(|m| m.get(&e.profile.did))
+                .map(|rc| rc.by.join(", "))
+                .unwrap_or_default();
+        }
         match self.items.get(e.idx) {
             Some(it) if it.author.did == e.profile.did => it.by.clone(),
             _ => String::new(),
@@ -448,7 +493,7 @@ impl FeedApp {
             action: decision_action(&e.decision).into(),
             did: e.profile.did.clone(),
             handle: e.profile.handle.clone(),
-            source: "tui:following".into(),
+            source: self.source(e.tab).into(),
             via: self.via(e),
             snapshot: Some(Snapshot::of(&e.profile, detailed)),
             ok: msg.err.is_none(),
@@ -539,6 +584,7 @@ mod tests {
     fn override_msg(prev: &str, decision: &str, lifted: bool, err: Option<&str>) -> ActMsg {
         ActMsg {
             undo: UndoEntry {
+                tab: TabId::Following,
                 idx: 0,
                 profile: Profile {
                     did: "did:them".into(),

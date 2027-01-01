@@ -10,7 +10,7 @@ use chrono::DateTime;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use super::feed::{FeedApp, Now, ProfileSlot};
+use super::feed::{FeedApp, Now, ProfileSlot, TabId};
 use super::render::{age_of, post_link};
 use crate::bsky::{FeedItem, Post, Profile};
 use crate::store;
@@ -281,10 +281,13 @@ impl FeedApp {
         Some(PLine::text(text, style))
     }
 
-    /// The account being looked at: the author of the current post, with the fetched
-    /// profile replacing the timeline summary once it has loaded.
+    /// The account being looked at: the current candidate or the author of the current
+    /// timeline post, with the fetched profile replacing the summary once it has loaded.
     pub fn subject(&self) -> Option<Profile> {
-        let p = self.items.get(self.cur)?.author.clone();
+        let p = match self.active() {
+            TabId::Candidates => self.list.get(self.idx)?.clone(),
+            TabId::Following => self.items.get(self.cur)?.author.clone(),
+        };
         Some(match self.profiles.get(&p.did) {
             Some(ProfileSlot::Loaded(full)) => (**full).clone(),
             _ => p,

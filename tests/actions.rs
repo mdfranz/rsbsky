@@ -4,6 +4,7 @@
 use rsbsky::bsky::{Client, Profile};
 use rsbsky::store::Entry;
 use rsbsky::tui::actions::{ActRequest, UndoEntry, run_act};
+use rsbsky::tui::feed::TabId;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -70,6 +71,7 @@ async fn writes(server: &MockServer) -> Vec<(String, Value)> {
 
 fn entry(decision: &str, prev: Option<&str>, record: &str) -> UndoEntry {
     UndoEntry {
+        tab: TabId::Following,
         idx: 0,
         profile: Profile {
             did: "did:them".into(),

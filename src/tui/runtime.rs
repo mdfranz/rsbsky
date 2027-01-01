@@ -4,7 +4,7 @@
 //! Requests run as spawned tasks, so slow HTTP never blocks input or redraws and quitting
 //! is immediate: shutdown aborts every outstanding task.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tracing::Instrument;
@@ -28,8 +28,26 @@ use super::feed::{ANIM_TICK, CHECK_PAGES, CheckOutcome, Effect, FeedApp, Msg, No
 use super::links::{LinkMode, LinkPass};
 use super::picker::open_url;
 use super::render::render;
-use crate::bsky::Client;
-use crate::store::Audit;
+use crate::app::{feed_candidates_from_client, is_new_entry};
+use crate::bsky::{Client, FeedItem};
+use crate::store::{Audit, Entry};
+
+/// How the runtime loads the Candidates tab (`Reposts` in `feed`, `New followers` in `review`).
+#[derive(Clone)]
+pub enum CandidateLoader {
+    Feed {
+        pages: usize,
+        backlog: bool,
+        entries: BTreeMap<String, Entry>,
+    },
+    Review {
+        /// Limit to the newest `N` followers (`<= 0` means all), matching `review --since`
+        /// and `App::followers`.
+        since: i64,
+        backlog: bool,
+        entries: BTreeMap<String, Entry>,
+    },
+}
 
 /// Puts the terminal in raw mode on the alternate screen and restores it on drop, whether
 /// the program ends normally, with an error, or by unwinding from a panic.
@@ -115,9 +133,31 @@ async fn tick_or_pending(i: &mut Option<Interval>) {
     }
 }
 
-/// Runs the feed UI until the user quits.
-pub async fn run(mut app: FeedApp, client: Client, audit: Audit) -> io::Result<()> {
+type FirstPage = (Vec<FeedItem>, String);
+
+/// Fetches the shared startup timeline page (`limit=100`) and caches only `Ok` results so
+/// transient startup errors are not pinned for the whole session.
+///
+/// Page 1 fetches 100 items (matching Go `bskyban` commit `4e32a71`) so Following and the
+/// Reposts candidate scan share one startup request; subsequent Following pages and refresh
+/// checks use [`PAGE_SIZE`] (50).
+async fn load_first_page(cell: &OnceCell<FirstPage>, c: &Client) -> Result<FirstPage, String> {
+    cell.get_or_try_init(|| async { c.get_timeline("", 100).await.map_err(|e| e.to_string()) })
+        .await
+        .cloned()
+}
+
+/// Runs the feed or review UI until the user quits.
+pub async fn run(
+    mut app: FeedApp,
+    client: Client,
+    audit: Audit,
+    loader: CandidateLoader,
+) -> io::Result<()> {
     let client = Arc::new(client);
+    let first_page: Arc<OnceCell<FirstPage>> = Arc::new(OnceCell::new());
+    let mut first_page_used = false;
+    let loader = Arc::new(loader);
     install_panic_hook();
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -243,8 +283,71 @@ pub async fn run(mut app: FeedApp, client: Client, audit: Audit) -> io::Result<(
                         .instrument(span),
                     );
                 }
+                Effect::LoadCandidates => {
+                    let (c, tx, loader, fp) = (
+                        client.clone(),
+                        tx.clone(),
+                        loader.clone(),
+                        first_page.clone(),
+                    );
+                    let kind = match loader.as_ref() {
+                        CandidateLoader::Feed { .. } => "feed",
+                        CandidateLoader::Review { .. } => "review",
+                    };
+                    let span = tracing::info_span!(
+                        "load candidates",
+                        logfire.msg = "load candidates",
+                        kind
+                    );
+                    tasks.spawn(
+                        async move {
+                            let result = match loader.as_ref() {
+                                CandidateLoader::Feed {
+                                    pages,
+                                    backlog,
+                                    entries,
+                                } => {
+                                    let first = load_first_page(&fp, &c).await;
+                                    match first {
+                                        Ok((items, next)) => feed_candidates_from_client(
+                                            &c, entries, items, next, *pages, *backlog,
+                                        )
+                                        .await
+                                        .map(|(list, rc)| (list, Some(rc)))
+                                        .map_err(|e| e.to_string()),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                CandidateLoader::Review {
+                                    since,
+                                    backlog,
+                                    entries,
+                                } => c
+                                    .get_followers(*since)
+                                    .await
+                                    .map(|fs| {
+                                        let list = fs
+                                            .into_iter()
+                                            .filter(|f| is_new_entry(&c.did, entries, f, *backlog))
+                                            .collect();
+                                        (list, None)
+                                    })
+                                    .map_err(|e| e.to_string()),
+                            };
+                            let _ = tx.send(Msg::CandidatesLoaded { result });
+                        }
+                        .instrument(span),
+                    );
+                }
                 Effect::LoadPage { id, cursor } => {
                     let (c, tx) = (client.clone(), tx.clone());
+                    let use_shared = cursor.is_empty()
+                        && !first_page_used
+                        && matches!(loader.as_ref(), CandidateLoader::Feed { .. });
+                    if use_shared {
+                        first_page_used = true;
+                    }
+                    let fp = first_page.clone();
                     let span = tracing::info_span!(
                         "load timeline page",
                         logfire.msg = "load timeline page",
@@ -253,10 +356,13 @@ pub async fn run(mut app: FeedApp, client: Client, audit: Audit) -> io::Result<(
                     );
                     tasks.spawn(
                         async move {
-                            let result = c
-                                .get_timeline(&cursor, PAGE_SIZE)
-                                .await
-                                .map_err(|e| e.to_string());
+                            let result = if use_shared {
+                                load_first_page(&fp, &c).await
+                            } else {
+                                c.get_timeline(&cursor, PAGE_SIZE)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            };
                             if let Ok((items, _)) = &result {
                                 tracing::Span::current().record("items", items.len());
                             }
@@ -346,4 +452,54 @@ pub async fn run(mut app: FeedApp, client: Client, audit: Audit) -> io::Result<(
     // Outstanding requests must not keep the process alive or the terminal busy.
     tasks.abort_all();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn load_first_page_does_not_cache_errors_and_caches_ok() {
+        let server = MockServer::start().await;
+        // First request fails with HTTP 500; second request succeeds.
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "cursor": "p2",
+                "feed": [{
+                    "post": {
+                        "uri": "at://did:a/app.bsky.feed.post/1",
+                        "cid": "c1",
+                        "author": { "did": "did:a", "handle": "a.test" },
+                        "record": { "text": "hello", "createdAt": "2026-01-01T00:00:00Z" }
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Client::new(&server.uri());
+        let cell: OnceCell<FirstPage> = OnceCell::new();
+
+        assert!(load_first_page(&cell, &client).await.is_err());
+        let (items, next) = load_first_page(&cell, &client).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(next, "p2");
+        // Third call reuses the cached Ok result without another HTTP request.
+        let (items2, next2) = load_first_page(&cell, &client).await.unwrap();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(next2, "p2");
+    }
 }

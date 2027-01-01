@@ -1057,6 +1057,7 @@ mod detail_tests {
             crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
         );
         a.follow_loading = false;
+        a.loading = false;
         a.items = vec![
             post(
                 "p1",
@@ -1529,6 +1530,7 @@ mod action_tests {
         );
         a.busy = false;
         let e = UndoEntry {
+            tab: crate::tui::feed::TabId::Following,
             idx: 0,
             profile: a.items[0].author.clone(),
             decision: "blocked".into(),
