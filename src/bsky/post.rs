@@ -71,31 +71,37 @@ pub fn expand_links(text: &str, facets: &[Facet]) -> String {
     let original_len = text.len() as i64;
     let mut reps: Vec<(usize, usize, &str)> = Vec::new();
     for f in facets {
+        let (s, e) = (f.index.byte_start, f.index.byte_end);
+        if s < 0 || s >= e || e > original_len {
+            continue;
+        }
+        let (s, e) = (s as usize, e as usize);
+        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
         for ft in &f.features {
-            let (s, e) = (f.index.byte_start, f.index.byte_end);
-            if ft.ty.ends_with("#link")
-                && !ft.uri.is_empty()
-                && s >= 0
-                && s < e
-                && e <= original_len
-            {
-                reps.push((s as usize, e as usize, &ft.uri));
+            if ft.ty.ends_with("#link") && !ft.uri.is_empty() {
+                reps.push((s, e, &ft.uri));
+                break;
             }
         }
     }
-    reps.sort_by_key(|r| std::cmp::Reverse(r.0)); // back to front so earlier offsets stay valid
-    let mut bytes = text.as_bytes().to_vec();
-    for (s, e, uri) in reps {
-        if e > bytes.len() {
-            continue;
-        }
-        let mut next = Vec::with_capacity(bytes.len() + uri.len());
-        next.extend_from_slice(&bytes[..s]);
-        next.extend_from_slice(uri.as_bytes());
-        next.extend_from_slice(&bytes[e..]);
-        bytes = next;
+    if reps.is_empty() {
+        return text.to_string();
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    reps.sort_by_key(|r| (r.0, r.1));
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for (s, e, uri) in reps {
+        if s < pos {
+            continue; // overlapping replacement
+        }
+        out.push_str(&text[pos..s]);
+        out.push_str(uri);
+        pos = e;
+    }
+    out.push_str(&text[pos..]);
+    out
 }
 
 #[derive(Deserialize, Default)]
@@ -322,6 +328,70 @@ mod tests {
         );
         assert_eq!(expand_links(t, &[facet(0, 999, "u")]), t);
         assert_eq!(expand_links("ab", &[facet(1, 1, "u")]), "ab");
+    }
+
+    #[test]
+    fn links_guard_overlapping_and_invalid_facets() {
+        // overlapping ranges: earlier/outer wins
+        assert_eq!(
+            expand_links("0123456789", &[facet(0, 10, "x"), facet(5, 10, "y")]),
+            "x"
+        );
+        // nested range inside a wider facet
+        assert_eq!(
+            expand_links("0123456789", &[facet(0, 10, "outer"), facet(2, 6, "inner")]),
+            "outer"
+        );
+        // duplicate-range across separate facets: first wins
+        assert_eq!(
+            expand_links(
+                "see link here",
+                &[
+                    facet(4, 8, "https://first.example"),
+                    facet(4, 8, "https://second.example"),
+                ]
+            ),
+            "see https://first.example here"
+        );
+        // duplicate link features within one facet: first wins
+        let dup: Facet = serde_json::from_value(json!({
+            "index": {"byteStart": 4, "byteEnd": 8},
+            "features": [
+                {"$type": "app.bsky.richtext.facet#link", "uri": "https://first.example"},
+                {"$type": "app.bsky.richtext.facet#link", "uri": "https://second.example"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            expand_links("see link here", &[dup]),
+            "see https://first.example here"
+        );
+        // invalid / out-of-bounds offsets
+        assert_eq!(
+            expand_links(
+                "hello",
+                &[
+                    facet(-1, 3, "https://a.example"),
+                    facet(3, 3, "https://b.example"),
+                    facet(4, 2, "https://c.example"),
+                    facet(0, 99, "https://d.example"),
+                ]
+            ),
+            "hello"
+        );
+        // multi-byte UTF-8 including emoji and a mid-codepoint boundary
+        let text = "héllo ex.com/a… 🚀 end";
+        let start = text.find("ex.com/a…").unwrap() as i64;
+        let end = start + "ex.com/a…".len() as i64;
+        assert_eq!(
+            expand_links(text, &[facet(start, end, "https://example.com/article")]),
+            "héllo https://example.com/article 🚀 end"
+        );
+        // byte 2 is inside "é" (bytes 1..3), so it must be ignored safely
+        assert_eq!(
+            expand_links("héllo", &[facet(2, 4, "https://bad")]),
+            "héllo"
+        );
     }
 
     #[test]
