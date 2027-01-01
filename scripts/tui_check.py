@@ -464,17 +464,22 @@ def main():
     e.close()
 
     # F: the accounts the author follows
-    follows_routes = [{"path": "/xrpc/app.bsky.graph.getFollows", "q": {"cursor": None}, "body": {"follows": [prof("did:x1", "x1.test", "Ex One"), prof("did:x2", "x2.test", "Ex Two")], "cursor": "n2"}},
-                      {"path": "/xrpc/app.bsky.graph.getFollows", "q": {"cursor": "n2"}, "body": {"follows": [prof("did:x3", "x3.test", "Ex Three")]}}]
+    follows_routes = [
+        {"path": "/xrpc/app.bsky.graph.getFollows", "q": {"cursor": None}, "body": {"follows": [prof("did:x1", "x1.test", "Ex One"), prof("did:x2", "x2.test", "Ex Two")], "cursor": "n2"}},
+        {"path": "/xrpc/app.bsky.graph.getFollows", "q": {"cursor": "n2"}, "body": {"follows": [prof("did:x3", "x3.test", "Ex Three")]}},
+    ]
+    for did, handle, name in (("did:x1", "x1.test", "Ex One"), ("did:x2", "x2.test", "Ex Two"), ("did:x3", "x3.test", "Ex Three")):
+        follows_routes.append({"path": "/xrpc/app.bsky.actor.getProfile", "q": {"actor": did}, "body": prof(did, handle, name)})
+        follows_routes.append({"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": did}, "body": {"feed": []}})
     e = Env(act_timeline() + follows_routes)
     start(e, binp, w=110, h=30)
     wait_for(lambda: "User Zero" in screen())
     tmux("send-keys", "-t", "t", "F")
-    check("F lists the accounts the author follows", wait_for(lambda: "Accounts followed by @user0.test" in screen() and "Ex One (@x1.test)" in screen()), screen())
+    check("F lists the accounts the author follows", wait_for(lambda: "Accounts followed by @user0.test" in screen() and "Ex One" in screen() and "@x1.test" in screen() and "1 of 2+" in screen()), screen())
     gf = [r for r in e.pds.trace if r["path"].endswith("getFollows")]
     check("...requested for that author, 100 per page", gf and gf[0]["query"]["actor"] == ["did:u0"] and gf[0]["query"]["limit"] == ["100"], gf)
-    tmux("send-keys", "-t", "t", "Down", "Down")
-    check("moving to the end pages in more", wait_for(lambda: "Ex Three (@x3.test)" in screen()), screen())
+    tmux("send-keys", "-t", "t", "Right", "Right")
+    check("moving to the end pages in more", wait_for(lambda: "Ex Three" in screen() and "@x3.test" in screen() and "3 of 3" in screen()), screen())
     tmux("send-keys", "-t", "t", "k")
     time.sleep(0.3)
     check("decision keys do nothing inside the browser", not os.path.exists(e.tmp + "/state.json"))

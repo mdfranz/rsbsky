@@ -983,12 +983,7 @@ impl FeedApp {
                 self.scroll = 0;
             }
             KeyCode::Char('R') => {
-                let mut effects = Vec::new();
-                if let Some(p) = self.subject()
-                    && let Some(e) = self.fetch_profile_if_missing(p.did)
-                {
-                    effects.push(e);
-                }
+                let mut effects = self.prefetch();
                 let need_load = self
                     .follows
                     .as_ref()
@@ -996,7 +991,7 @@ impl FeedApp {
                 if need_load {
                     effects.extend(self.load_follows());
                 }
-                if !effects.is_empty() {
+                if !effects.is_empty() || self.err.is_some() {
                     self.err = None;
                 }
                 return effects;
@@ -3295,6 +3290,43 @@ mod tests {
         let eff = a.on_key(key(KeyCode::Char('R')), now);
         assert_eq!(fetches(&eff), ["did:f0"]);
         assert!(a.err.is_none());
+        // R retries a failed prefetch for the next account (selected + 1) and clears err
+        a.on_key(key(KeyCode::Esc), now);
+        let req_pair = open_browser(&mut a, now);
+        deliver(&mut a, req_pair, follow_page(2, ""), now);
+        a.on_msg(
+            Msg::Profile {
+                did: "did:f1".into(),
+                result: Err("next profile down".into()),
+            },
+            now,
+        );
+        assert_eq!(a.err.as_deref(), Some("next profile down"));
+        assert_eq!(a.hint_items(), ["R retry", "esc back"]);
+        let eff = a.on_key(key(KeyCode::Char('R')), now);
+        assert_eq!(fetches(&eff), ["did:f1"]);
+        assert!(a.err.is_none());
+        assert_eq!(
+            a.hint_items(),
+            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+        );
+        // R clears an unrelated error even with no missing profiles or pending pages
+        a.on_msg(
+            Msg::OpenDone {
+                result: Err("no browser".into()),
+                status: String::new(),
+                err_prefix: "open profile",
+            },
+            now,
+        );
+        assert_eq!(a.err.as_deref(), Some("open profile: no browser"));
+        assert_eq!(a.hint_items(), ["R retry", "esc back"]);
+        assert!(a.on_key(key(KeyCode::Char('R')), now).is_empty());
+        assert!(a.err.is_none());
+        assert_eq!(
+            a.hint_items(),
+            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+        );
         // a page for a browser that was closed and reopened is ignored
         a.on_key(key(KeyCode::Esc), now);
         let req2 = open_browser(&mut a, now);
