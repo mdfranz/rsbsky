@@ -1,0 +1,25 @@
+{
+ "files": {
+  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"delete-post\", \"did\": \"did:me\", \"handle\": \"me.test\", \"source\": \"cli\", \"ok\": false, \"error\": \"that post isn't yours; only your own posts can be deleted\", \"detail\": \"at://did:other/app.bsky.feed.post/rk9\"}\n"
+ },
+ "modes": {
+  "audit.jsonl": "0o600",
+  "home/": "0o755"
+ },
+ "status": 1,
+ "stderr": "at://did:other/app.bsky.feed.post/rk9: that post isn't yours; only your own posts can be deleted\nerror: 1 of 1 failed\n",
+ "stdout": "",
+ "trace": [
+  {
+   "auth": null,
+   "body": {
+    "identifier": "me.test",
+    "password": "pw"
+   },
+   "ctype": "application/json",
+   "method": "POST",
+   "path": "/xrpc/com.atproto.server.createSession",
+   "query": {}
+  }
+ ]
+}

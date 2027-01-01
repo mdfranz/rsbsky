@@ -364,6 +364,12 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
         Cmd::Feed(a) => check_theme(a.theme.as_deref(), a.list)?,
         Cmd::Posts(a) => check_theme(a.theme.as_deref(), a.list || a.json)?,
         Cmd::Review(a) => check_theme(a.theme.as_deref(), false)?,
+        Cmd::Post(a)
+            if a.text.first().map(String::as_str) != Some("-")
+                && a.text.join(" ").trim().is_empty() =>
+        {
+            return Err(CliError::Usage("post needs some text".into()));
+        }
         _ => {}
     }
 
@@ -424,6 +430,10 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                 .await
                 .map_err(|e| CliError::Failure(e.to_string()))
         }
+        Cmd::Posts(a) if a.list || a.json => {
+            commands::posts_list(&app, a.n, a.json, out, terminal_width()).await?;
+            Ok(())
+        }
         Cmd::Posts(_) => Err(not_implemented("posts", 6)),
         Cmd::Review(a) => {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -440,9 +450,6 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             tui::run_review(app, a.since, opts)
                 .await
                 .map_err(|e| CliError::Failure(e.to_string()))
-        }
-        Cmd::Post(_) | Cmd::DeletePost(_) | Cmd::Like(_) | Cmd::Unlike(_) => {
-            Err(not_implemented("post commands", 6))
         }
         headless => {
             let stdin = std::io::stdin();
@@ -462,6 +469,10 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                 Cmd::Follow(a) => ctx.cmd_act("follow", &a.ids, a.dry_run).await,
                 Cmd::Unfollow(a) => ctx.cmd_act("unfollow", &a.ids, a.dry_run).await,
                 Cmd::Keep(a) => ctx.cmd_act("keep", &a.ids, a.dry_run).await,
+                Cmd::Post(a) => ctx.cmd_post(&a.text, a.dry_run).await,
+                Cmd::DeletePost(a) => ctx.cmd_delete_post(&a.posts, a.dry_run).await,
+                Cmd::Like(a) => ctx.cmd_like("like", &a.posts, a.dry_run).await,
+                Cmd::Unlike(a) => ctx.cmd_like("unlike", &a.posts, a.dry_run).await,
                 _ => unreachable!("handled above"),
             }
         }
@@ -672,5 +683,43 @@ mod tests {
         };
         assert_eq!(a.pages, 5);
         assert!(a.backlog);
+    }
+
+    #[test]
+    fn phase6_cli_flags() {
+        let c = Cli::try_parse_from(["rsbsky", "posts", "--list", "--json", "-n", "12"]).unwrap();
+        let Some(Cmd::Posts(a)) = c.command else {
+            panic!("expected posts command");
+        };
+        assert!(a.list && a.json && a.n == 12);
+
+        let c = Cli::try_parse_from(["rsbsky", "post", "--dry-run", "hello", "world"]).unwrap();
+        let Some(Cmd::Post(a)) = c.command else {
+            panic!("expected post command");
+        };
+        assert!(a.dry_run && a.text == ["hello", "world"]);
+
+        let c = Cli::try_parse_from(["rsbsky", "post", "-"]).unwrap();
+        let Some(Cmd::Post(a)) = c.command else {
+            panic!("expected post command");
+        };
+        assert!(!a.dry_run && a.text == ["-"]);
+
+        let c = Cli::try_parse_from(["rsbsky", "delete-post", "--dry-run", "rk1", "rk2"]).unwrap();
+        let Some(Cmd::DeletePost(a)) = c.command else {
+            panic!("expected delete-post command");
+        };
+        assert!(a.dry_run && a.posts == ["rk1", "rk2"]);
+
+        let c = Cli::try_parse_from(["rsbsky", "like", "at://did:x/app.bsky.feed.post/1"]).unwrap();
+        assert!(matches!(c.command, Some(Cmd::Like(a)) if !a.dry_run && a.posts.len() == 1));
+        let c = Cli::try_parse_from([
+            "rsbsky",
+            "unlike",
+            "--dry-run",
+            "at://did:x/app.bsky.feed.post/1",
+        ])
+        .unwrap();
+        assert!(matches!(c.command, Some(Cmd::Unlike(a)) if a.dry_run && a.posts.len() == 1));
     }
 }

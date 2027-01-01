@@ -1,0 +1,25 @@
+{
+ "files": {
+  "audit.jsonl": "{\"ts\": \"<NOW>\", \"action\": \"post\", \"did\": \"did:me\", \"handle\": \"me.test\", \"source\": \"cli\", \"dryRun\": true, \"ok\": true, \"detail\": \"h\\u00e9llo world\"}\n"
+ },
+ "modes": {
+  "audit.jsonl": "0o600",
+  "home/": "0o755"
+ },
+ "status": 0,
+ "stderr": "",
+ "stdout": "[dry-run] would post (11 characters):\nh\u00e9llo world\n",
+ "trace": [
+  {
+   "auth": null,
+   "body": {
+    "identifier": "me.test",
+    "password": "pw"
+   },
+   "ctype": "application/json",
+   "method": "POST",
+   "path": "/xrpc/com.atproto.server.createSession",
+   "query": {}
+  }
+ ]
+}
