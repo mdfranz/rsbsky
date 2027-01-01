@@ -7,9 +7,13 @@ pub mod profile;
 pub mod records;
 
 pub use client::{Client, Error};
-pub use feed::{FeedItem, PostRef, PostStats, Repost};
+pub use feed::{FeedItem, PostRef, PostStats, ReplyRef, Repost};
 pub use post::{LinkCard, Post};
 pub use profile::{Profile, Viewer};
+pub use records::{
+    LIKE_COLLECTION, MAX_POST_GRAPHEMES, POST_COLLECTION, PostOptions, REPOST_COLLECTION,
+    link_facets, post_grapheme_count, validate_post_text,
+};
 
 use serde::{Deserialize, Deserializer};
 
@@ -22,16 +26,22 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
+/// The record key at the end of an `at://` URI.
+pub fn rkey(uri: &str) -> &str {
+    uri.rfind('/').map_or(uri, |i| &uri[i + 1..])
+}
+
+/// An account's bsky.app page; `actor` is a handle or a DID.
+pub fn profile_url(actor: &str) -> String {
+    format!("https://bsky.app/profile/{actor}")
+}
+
 /// Turns `at://did/app.bsky.feed.post/rkey` into its bsky.app link.
 pub fn post_url(uri: &str) -> String {
-    if let (Some(i), Some(rest)) = (uri.rfind('/'), uri.strip_prefix("at://")) {
+    if let Some(rest) = uri.strip_prefix("at://") {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 3 {
-            return format!(
-                "https://bsky.app/profile/{}/post/{}",
-                parts[0],
-                &uri[i + 1..]
-            );
+            return format!("{}/post/{}", profile_url(parts[0]), rkey(uri));
         }
     }
     uri.to_string()
@@ -43,10 +53,14 @@ mod tests {
 
     #[test]
     fn urls() {
+        const URI: &str = "at://did:plc:x/app.bsky.feed.post/3k";
+        assert_eq!(rkey(URI), "3k");
+        assert_eq!(rkey("plain"), "plain");
         assert_eq!(
-            post_url("at://did:plc:x/app.bsky.feed.post/3k"),
-            "https://bsky.app/profile/did:plc:x/post/3k"
+            profile_url("a.example"),
+            "https://bsky.app/profile/a.example"
         );
+        assert_eq!(post_url(URI), "https://bsky.app/profile/did:plc:x/post/3k");
         assert_eq!(post_url("at://x/y"), "at://x/y");
         assert_eq!(post_url("other"), "other");
     }
