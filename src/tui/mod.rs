@@ -22,6 +22,7 @@ pub struct FeedOptions {
     /// Background check interval; zero turns checking off.
     pub refresh: Duration,
     pub fancy: bool,
+    pub motion: bool,
     /// Timeline pages (100 posts each) to scan for repost authors.
     pub pages: usize,
     /// Include authors you skipped earlier.
@@ -33,6 +34,7 @@ pub struct ReviewOptions {
     pub theme: &'static str,
     /// Include followers you skipped earlier.
     pub backlog: bool,
+    pub motion: bool,
 }
 
 /// Options for the own-posts UI.
@@ -41,12 +43,13 @@ pub struct PostsOptions {
     /// Background check interval; zero turns checking off.
     pub refresh: Duration,
     pub fancy: bool,
+    pub motion: bool,
 }
 
 /// Shows your Following timeline and Reposts tab until the user quits.
 pub async fn run_feed(app: App, opts: FeedOptions) -> std::io::Result<()> {
     let entries = app.state.entries.clone();
-    let feed = FeedApp::new_feed(
+    let mut feed = FeedApp::new_feed(
         theme::active(opts.theme),
         opts.refresh,
         opts.fancy,
@@ -55,6 +58,7 @@ pub async fn run_feed(app: App, opts: FeedOptions) -> std::io::Result<()> {
         &app.client.handle,
         app.state,
     );
+    feed.motion = opts.motion;
     let loader = CandidateLoader::Feed {
         pages: opts.pages,
         backlog: opts.backlog,
@@ -77,13 +81,14 @@ pub async fn run_feed(app: App, opts: FeedOptions) -> std::io::Result<()> {
 /// `review --since`, `App::followers`, and Go `bskyban::RunReview`.
 pub async fn run_review(app: App, since: i64, opts: ReviewOptions) -> std::io::Result<()> {
     let entries = app.state.entries.clone();
-    let review = FeedApp::new_review(
+    let mut review = FeedApp::new_review(
         theme::active(opts.theme),
         opts.backlog,
         &app.client.did,
         &app.client.handle,
         app.state,
     );
+    review.motion = opts.motion;
     let loader = CandidateLoader::Review {
         since,
         backlog: opts.backlog,
@@ -98,7 +103,7 @@ pub async fn run_review(app: App, since: i64, opts: ReviewOptions) -> std::io::R
 
 /// Shows your own posts and replies until the user quits.
 pub async fn run_posts(app: App, opts: PostsOptions) -> std::io::Result<()> {
-    let posts = FeedApp::new_posts(
+    let mut posts = FeedApp::new_posts(
         theme::active(opts.theme),
         opts.refresh,
         opts.fancy,
@@ -106,6 +111,7 @@ pub async fn run_posts(app: App, opts: PostsOptions) -> std::io::Result<()> {
         &app.client.handle,
         app.state,
     );
+    posts.motion = opts.motion;
     use tracing::Instrument;
     let span = tracing::info_span!(
         "posts session",

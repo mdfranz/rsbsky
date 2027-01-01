@@ -362,8 +362,13 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
                 bottom.push(Line::from(span(format!("  {label}"), Style::new())));
             }
         }
-    } else if !app.status.is_empty() && !app.composing {
-        bottom.push(Line::from(span(app.status.clone(), th.warn_style())));
+    } else if app.status_visible(now) && !app.composing {
+        let style = if app.status_dimmed(now) {
+            th.dim_style()
+        } else {
+            th.warn_style()
+        };
+        bottom.push(Line::from(span(app.status.clone(), style)));
     }
     for h in app.hint_lines() {
         bottom.push(Line::from(span(h, th.dim_style())));
@@ -2438,5 +2443,62 @@ mod compose_and_posts_tests {
         let header = &draw_tb(&a).1[0];
         assert!(!header.contains("⚠ refresh failed"), "{header}");
         assert_eq!(header, "rsbsky posts");
+    }
+
+    #[test]
+    fn status_renders_warn_then_dim_then_clears_and_respects_motion_and_sticky() {
+        let t0 = now();
+        let draw_at = |a: &FeedApp, t: Now| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+            render(a, &mut buf, t);
+            let lines = buffer_text(&buf);
+            (buf, lines)
+        };
+        let status_row =
+            |lines: &[String], needle: &str| lines.iter().position(|l| l.contains(needle));
+
+        // Motion on: warn at t0, dim at t0 + 3s, cleared at t0 + 4s.
+        let mut a = FeedApp::new_feed(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.follow_loading = false;
+        a.loading = false;
+        a.on_msg(Msg::Resize(100, 12), t0);
+        a.items = vec![item("1", "did:a", "a.test", "hi")];
+        a.set_status("liked", t0);
+        let (buf, lines) = draw_at(&a, t0);
+        let y = status_row(&lines, "liked").expect("status visible at t0");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.warn);
+
+        let t3 = t0.plus(crate::tui::feed::STATUS_DIM_AFTER);
+        let (buf, lines) = draw_at(&a, t3);
+        let y = status_row(&lines, "liked").expect("status still visible while dimmed at 3s");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.dim);
+
+        let t4 = t0.plus(crate::tui::feed::STATUS_DIM_AFTER + crate::tui::feed::STATUS_CLEAR_AFTER);
+        let (_, lines) = draw_at(&a, t4);
+        assert!(status_row(&lines, "liked").is_none());
+
+        // Motion off: warn before 3s, disappears at 3s without dimming.
+        a.motion = false;
+        a.set_status("liked", t0);
+        let (buf, lines) = draw_at(&a, t0.plus(Duration::from_secs(2)));
+        let y = status_row(&lines, "liked").expect("status visible at 2s");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.warn);
+        let (_, lines) = draw_at(&a, t3);
+        assert!(status_row(&lines, "liked").is_none());
+
+        // Sticky confirmation prompt stays warn at t0 + 60s.
+        a.motion = true;
+        a.set_sticky_status("Unfollow @a.test? Press u again to confirm.");
+        let (buf, lines) = draw_at(&a, t0.plus(Duration::from_secs(60)));
+        let y = status_row(&lines, "Unfollow @a.test?").expect("sticky prompt stays visible");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.warn);
     }
 }

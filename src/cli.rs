@@ -31,6 +31,7 @@ Environment:
   BSKYBAN_AUDIT                    optional audit log (default ~/.local/state/bskyban/audit.jsonl)
   XDG_STATE_HOME                   moves the default state directory (must be absolute)
   BSKYBAN_FANCY                    1 = same as --fancy (highlight newly inserted posts)
+  BSKYBAN_MOTION                   0 = disable animations
   BSKYBAN_THEME                    auto (default), dark, light, ansi, dracula, catppuccin
   BROWSER                          opener for links (default open / xdg-open)
   NO_COLOR                         disable colour";
@@ -246,6 +247,18 @@ pub fn env_on(name: &str) -> bool {
     )
 }
 
+fn is_env_off(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Whether the variable is set to 0, false, no or off.
+pub fn env_off(name: &str) -> bool {
+    is_env_off(&env(name))
+}
+
 impl Cli {
     /// The command being run, for telemetry (never includes arguments or identifiers).
     pub fn command_name(&self) -> &'static str {
@@ -417,6 +430,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                 theme: name,
                 refresh: a.refresh,
                 fancy: a.fancy || env_on("BSKYBAN_FANCY"),
+                motion: !env_off("BSKYBAN_MOTION"),
                 pages: a.pages as usize,
                 backlog: a.backlog,
             };
@@ -440,6 +454,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                 theme: name,
                 refresh: a.refresh,
                 fancy: a.fancy || env_on("BSKYBAN_FANCY"),
+                motion: !env_off("BSKYBAN_MOTION"),
             };
             tui::run_posts(app, opts)
                 .await
@@ -456,6 +471,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             let opts = tui::ReviewOptions {
                 theme: name,
                 backlog: a.backlog,
+                motion: !env_off("BSKYBAN_MOTION"),
             };
             tui::run_review(app, a.since, opts)
                 .await
@@ -731,5 +747,17 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(c.command, Some(Cmd::Unlike(a)) if a.dry_run && a.posts.len() == 1));
+    }
+
+    #[test]
+    fn env_off_parsing() {
+        assert!(!is_env_off(""));
+        assert!(!is_env_off("1"));
+        assert!(!is_env_off("true"));
+        assert!(is_env_off("0"));
+        assert!(is_env_off("false"));
+        assert!(is_env_off("no"));
+        assert!(is_env_off("off"));
+        assert!(is_env_off(" OFF "));
     }
 }
