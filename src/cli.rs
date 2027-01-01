@@ -425,7 +425,22 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
                 .map_err(|e| CliError::Failure(e.to_string()))
         }
         Cmd::Posts(_) => Err(not_implemented("posts", 6)),
-        Cmd::Review(_) => Err(not_implemented("review", 5)),
+        Cmd::Review(a) => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(CliError::Failure(
+                    "the review view needs a terminal (use list for plain output)".into(),
+                ));
+            }
+            let name = theme::resolve(a.theme.as_deref(), &env("BSKYBAN_THEME"))
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let opts = tui::ReviewOptions {
+                theme: name,
+                backlog: a.backlog,
+            };
+            tui::run_review(app, a.since, opts)
+                .await
+                .map_err(|e| CliError::Failure(e.to_string()))
+        }
         Cmd::Post(_) | Cmd::DeletePost(_) | Cmd::Like(_) | Cmd::Unlike(_) => {
             Err(not_implemented("post commands", 6))
         }
@@ -609,5 +624,53 @@ mod tests {
             store::audit::go_json("[\"<&>\"]".into()),
             "[\"\\u003c\\u0026\\u003e\"]"
         );
+    }
+
+    #[test]
+    fn review_cli_flags() {
+        let c = Cli::try_parse_from(["rsbsky", "review"]).unwrap();
+        let Some(Cmd::Review(a)) = c.command else {
+            panic!("expected review command");
+        };
+        assert_eq!(a.since, 0);
+        assert!(!a.backlog);
+        assert!(a.theme.is_none());
+
+        let c = Cli::try_parse_from([
+            "rsbsky",
+            "review",
+            "--since",
+            "25",
+            "--backlog",
+            "--theme",
+            "dracula",
+        ])
+        .unwrap();
+        let Some(Cmd::Review(a)) = c.command else {
+            panic!("expected review command");
+        };
+        assert_eq!(a.since, 25);
+        assert!(a.backlog);
+        assert_eq!(a.theme.as_deref(), Some("dracula"));
+
+        assert!(Cli::try_parse_from(["rsbsky", "review", "--pages", "2"]).is_err());
+        assert!(Cli::try_parse_from(["rsbsky", "review", "--since", "nope"]).is_err());
+    }
+
+    #[test]
+    fn feed_pages_and_backlog_flags() {
+        let c = Cli::try_parse_from(["rsbsky", "feed"]).unwrap();
+        let Some(Cmd::Feed(a)) = c.command else {
+            panic!("expected feed command");
+        };
+        assert_eq!(a.pages, 3);
+        assert!(!a.backlog);
+
+        let c = Cli::try_parse_from(["rsbsky", "feed", "--pages", "5", "--backlog"]).unwrap();
+        let Some(Cmd::Feed(a)) = c.command else {
+            panic!("expected feed command");
+        };
+        assert_eq!(a.pages, 5);
+        assert!(a.backlog);
     }
 }
