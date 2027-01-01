@@ -232,12 +232,6 @@ impl From<bsky::Error> for CliError {
     }
 }
 
-fn not_implemented(cmd: &str, phase: u8) -> CliError {
-    CliError::Failure(format!(
-        "{cmd}: not yet implemented in rsbsky (planned: phase {phase})"
-    ))
-}
-
 fn env(name: &str) -> String {
     std::env::var_os(name)
         .map(|v| v.to_string_lossy().into_owned())
@@ -434,7 +428,23 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             commands::posts_list(&app, a.n, a.json, out, terminal_width()).await?;
             Ok(())
         }
-        Cmd::Posts(_) => Err(not_implemented("posts", 6)),
+        Cmd::Posts(a) => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(CliError::Failure(
+                    "the posts view needs a terminal (use --list for plain output)".into(),
+                ));
+            }
+            let name = theme::resolve(a.theme.as_deref(), &env("BSKYBAN_THEME"))
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let opts = tui::PostsOptions {
+                theme: name,
+                refresh: a.refresh,
+                fancy: a.fancy || env_on("BSKYBAN_FANCY"),
+            };
+            tui::run_posts(app, opts)
+                .await
+                .map_err(|e| CliError::Failure(e.to_string()))
+        }
         Cmd::Review(a) => {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 return Err(CliError::Failure(
