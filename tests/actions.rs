@@ -195,19 +195,66 @@ async fn an_unknown_record_is_looked_up_from_the_profile() {
 }
 
 #[tokio::test]
-async fn a_lookup_that_fails_or_finds_nothing_still_counts_as_lifted_without_a_delete() {
+async fn failed_profile_lookup_on_override_aborts_before_creating_anything() {
     let server = MockServer::start().await;
     let c = client(&server).await;
     Mock::given(method("GET"))
-        .respond_with(failing(500, "Boom"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", "did:them"))
+        .respond_with(failing(500, "UpstreamFailure"))
         .mount(&server)
         .await;
-    let msg = run_act(&c, decide(entry("kept", Some("blocked"), ""), true, "")).await;
-    assert!(
-        msg.err.is_none() && msg.lifted,
-        "nothing to delete is not an error"
-    );
+    delete_ok(&server, BLOCK).await;
+    create_ok(&server, FOLLOW, "at://did:me/app.bsky.graph.follow/never").await;
+
+    for target in ["followed", "kept"] {
+        let msg = run_act(&c, decide(entry(target, Some("blocked"), ""), true, "")).await;
+        let err = msg.err.as_deref().unwrap_or_default();
+        assert!(
+            err.contains("getProfile") && err.contains("UpstreamFailure"),
+            "target={target}: err={err:?}"
+        );
+        assert!(!msg.lifted, "target={target}: nothing was lifted");
+        assert!(
+            msg.new_uri.is_empty(),
+            "target={target}: no record should be created"
+        );
+    }
     assert!(writes(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn lookup_finding_no_remote_record_overrides_without_deleting_or_lifting() {
+    let server = MockServer::start().await;
+    let c = client(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/app.bsky.actor.getProfile"))
+        .and(query_param("actor", "did:them"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"did":"did:them","handle":"them.test","viewer":{}})),
+        )
+        .mount(&server)
+        .await;
+
+    for prev in ["blocked", "followed"] {
+        let msg = run_act(&c, decide(entry("kept", Some(prev), ""), true, "")).await;
+        assert!(msg.err.is_none(), "prev={prev}: err={:?}", msg.err);
+        assert!(!msg.lifted, "prev={prev}: no remote record was deleted");
+        assert!(msg.new_uri.is_empty());
+    }
+    assert!(writes(&server).await.is_empty());
+
+    create_ok(&server, FOLLOW, "at://did:me/app.bsky.graph.follow/f1").await;
+    let msg = run_act(&c, decide(entry("followed", Some("blocked"), ""), true, "")).await;
+    assert!(msg.err.is_none(), "err={:?}", msg.err);
+    assert!(!msg.lifted, "no remote block record existed to delete");
+    assert_eq!(msg.new_uri, "at://did:me/app.bsky.graph.follow/f1");
+    let w = writes(&server).await;
+    assert_eq!(
+        w.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["createRecord"]
+    );
 }
 
 #[tokio::test]
