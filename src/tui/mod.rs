@@ -1,6 +1,7 @@
 //! Terminal UI: themes, the Following/Reposts feed view, follower review and runtime.
 
 pub mod actions;
+pub mod compose;
 pub mod detail;
 pub mod feed;
 pub mod links;
@@ -32,6 +33,14 @@ pub struct ReviewOptions {
     pub theme: &'static str,
     /// Include followers you skipped earlier.
     pub backlog: bool,
+}
+
+/// Options for the own-posts UI.
+pub struct PostsOptions {
+    pub theme: &'static str,
+    /// Background check interval; zero turns checking off.
+    pub refresh: Duration,
+    pub fancy: bool,
 }
 
 /// Shows your Following timeline and Reposts tab until the user quits.
@@ -83,6 +92,27 @@ pub async fn run_review(app: App, since: i64, opts: ReviewOptions) -> std::io::R
     use tracing::Instrument;
     let span = tracing::info_span!("review session", logfire.msg = "review session");
     runtime::run(review, app.client, app.audit, loader)
+        .instrument(span)
+        .await
+}
+
+/// Shows your own posts and replies until the user quits.
+pub async fn run_posts(app: App, opts: PostsOptions) -> std::io::Result<()> {
+    let posts = FeedApp::new_posts(
+        theme::active(opts.theme),
+        opts.refresh,
+        opts.fancy,
+        &app.client.did,
+        &app.client.handle,
+        app.state,
+    );
+    use tracing::Instrument;
+    let span = tracing::info_span!(
+        "posts session",
+        logfire.msg = "posts session",
+        refresh_secs = opts.refresh.as_secs()
+    );
+    runtime::run(posts, app.client, app.audit, CandidateLoader::Posts)
         .instrument(span)
         .await
 }

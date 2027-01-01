@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::actions::{ActMsg, ActRequest, UndoEntry};
+use super::compose::{ComposeInput, DeletedMsg, LikedMsg, PostedMsg};
 use super::detail::PLine;
 use super::picker::{PickLink, post_links};
 use super::theme::Theme;
@@ -82,6 +83,7 @@ pub struct CheckOutcome {
 pub enum Mode {
     Feed,
     Review,
+    Posts,
 }
 
 /// Active tab in the feed / review UI.
@@ -136,6 +138,14 @@ pub enum Msg {
     },
     /// A remote action requested with [`Effect::Act`] finished.
     Act(Box<ActMsg>),
+    /// A post, reply, quote post, or repost finished.
+    Posted(Box<PostedMsg>),
+    /// A like or unlike finished.
+    Liked(Box<LikedMsg>),
+    /// A post deletion finished.
+    Deleted(Box<DeletedMsg>),
+    /// Bracketed paste from the terminal.
+    Paste(String),
     /// A page of the accounts being browsed (see [`Effect::LoadFollows`]).
     FollowsPage {
         req: u64,
@@ -172,6 +182,20 @@ pub enum Effect {
     },
     /// Perform the remote half of a decision (answered with [`Msg::Act`]).
     Act(Box<ActRequest>),
+    /// Publish a post (with optional reply and quote-post refs).
+    Post {
+        text: String,
+        reply: Option<crate::bsky::ReplyRef>,
+        quote: Option<crate::bsky::PostRef>,
+    },
+    /// Create a plain repost without a comment.
+    Repost {
+        quote: crate::bsky::PostRef,
+    },
+    /// Like or unlike the given post (answered with [`Msg::Liked`]).
+    Like(Box<FeedItem>),
+    /// Delete one of your own posts (answered with [`Msg::Deleted`]).
+    DeletePost(Box<FeedItem>),
     /// Load a page of the accounts `actor` follows (answered with [`Msg::FollowsPage`]).
     LoadFollows {
         req: u64,
@@ -294,7 +318,14 @@ pub struct FeedApp {
     // States that block automatic insertion once later phases add them (detail view,
     // composer, busy actions). Always false in Phase 2, but already consulted.
     pub in_post: bool,
+    /// Stays false until #23 draws the composer and updates `hint_items()`.
+    pub(super) compose_enabled: bool,
     pub composing: bool,
+    pub reply_to: Option<FeedItem>,
+    pub quoting: Option<FeedItem>,
+    pub input: ComposeInput,
+    /// Post URIs reposted during this session (duplicate-repost guard).
+    pub reposted: HashSet<String>,
     pub busy: bool,
 
     // detail view
@@ -389,7 +420,12 @@ impl FeedApp {
             fresh: HashMap::new(),
             animating: false,
             in_post: false,
+            compose_enabled: false,
             composing: false,
+            reply_to: None,
+            quoting: None,
+            input: ComposeInput::default(),
+            reposted: HashSet::new(),
             busy: false,
             profiles: HashMap::new(),
             posts: HashMap::new(),
@@ -442,6 +478,23 @@ impl FeedApp {
         app
     }
 
+    /// Creates a single-tab `posts` TUI showing your own posts and replies.
+    pub fn new_posts(
+        theme: Theme,
+        refresh: Duration,
+        fancy: bool,
+        me_did: &str,
+        me_handle: &str,
+        state: State,
+    ) -> Self {
+        let mut app = Self::new_feed(theme, refresh, fancy, false, me_did, me_handle, state);
+        app.mode = Mode::Posts;
+        app.title = "posts";
+        app.tabs = vec![TabId::Following];
+        app.loading = false;
+        app
+    }
+
     /// Currently active tab.
     pub fn active(&self) -> TabId {
         self.tabs[self.tab]
@@ -452,7 +505,7 @@ impl FeedApp {
         self.next_id
     }
 
-    /// Effects to run at startup: load the first timeline page (feed) and candidates.
+    /// Effects to run at startup: load the first timeline page (feed/posts) and candidates.
     pub fn start(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.has_timeline {
@@ -463,7 +516,9 @@ impl FeedApp {
                 cursor: String::new(),
             });
         }
-        effects.push(Effect::LoadCandidates);
+        if self.tabs.contains(&TabId::Candidates) {
+            effects.push(Effect::LoadCandidates);
+        }
         effects
     }
 
@@ -817,6 +872,9 @@ impl FeedApp {
     // ------------------------------------------------------------------ input
 
     pub fn on_key(&mut self, key: KeyEvent, now: Now) -> Vec<Effect> {
+        if self.composing {
+            return self.compose_key(key);
+        }
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         if self.picking.is_some() && !ctrl_c {
@@ -848,6 +906,25 @@ impl FeedApp {
         match key.code {
             KeyCode::Char('u') => return self.unfollow_key(&confirm),
             KeyCode::Char('F') => return self.open_follows(),
+            KeyCode::Char('n') if self.has_timeline && self.compose_enabled => {
+                self.start_compose(None, None);
+                return Vec::new();
+            }
+            KeyCode::Char('r') if self.has_timeline && self.compose_enabled => {
+                if let Some(it) = self.selected() {
+                    self.start_compose(Some(it), None);
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('t') if self.has_timeline && self.compose_enabled => {
+                if let Some(it) = self.selected().filter(|it| !it.uri.is_empty()) {
+                    self.start_compose(None, Some(it));
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('h') if self.has_timeline && self.compose_enabled => {
+                return self.like_key();
+            }
             KeyCode::Char('o') if self.has_timeline => {
                 self.open_key();
                 return Vec::new();
@@ -957,6 +1034,7 @@ impl FeedApp {
                 None
             }
             KeyCode::Char('U') => return self.undo_key(),
+            KeyCode::Char('d') if self.compose_enabled => return self.delete_key(confirm),
             KeyCode::Char(c @ ('b' | 'f' | 'k')) => {
                 let effects = self.decision_key(c, confirm);
                 if !effects.is_empty() {
@@ -1194,7 +1272,7 @@ impl FeedApp {
     // ------------------------------------------------------------------ checks
 
     /// Starts a read-only check for posts newer than what is shown or pending.
-    fn start_check(&mut self, manual: bool) -> Vec<Effect> {
+    pub(super) fn start_check(&mut self, manual: bool) -> Vec<Effect> {
         if !self.has_timeline {
             return Vec::new();
         }
@@ -1382,6 +1460,16 @@ impl FeedApp {
                 Vec::new()
             }
             Msg::Act(msg) => self.apply_act(*msg, now),
+            Msg::Posted(msg) => self.apply_posted(*msg),
+            Msg::Liked(msg) => self.apply_liked(*msg),
+            Msg::Deleted(msg) => self.apply_deleted(*msg, now),
+            Msg::Paste(text) => {
+                if self.composing && !self.busy {
+                    self.input.insert_str(&text);
+                    self.err = None;
+                }
+                Vec::new()
+            }
             Msg::FollowsPage { req, result } => {
                 let Some(b) = self.follows.as_mut().filter(|b| b.req == req) else {
                     return Vec::new();
