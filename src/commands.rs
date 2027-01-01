@@ -1,4 +1,5 @@
-//! Headless subcommands: `log`, `list`, `baseline`, `show` and the decision commands
+//! Headless subcommands: `log`, `list`, `baseline`, `show`, `posts --list/--json`,
+//! `post`, `delete-post`, `like`, `unlike`, and the decision commands
 //! (`block`, `unblock`, `follow`, `unfollow`, `keep`). Port of Go `internal/cli`.
 
 use std::io::{BufRead, Write};
@@ -8,10 +9,10 @@ use chrono::{DateTime, Duration, Local, Utc};
 use serde::Serialize;
 
 use crate::app::App;
-use crate::bsky::Profile;
+use crate::bsky::{self, Profile};
 use crate::cli::{CliError, LogArgs, format_post};
 use crate::store::{self, AuditEvent, Snapshot};
-use crate::termtext::{human_age, sanitize};
+use crate::termtext::{collapse_ws, human_age, sanitize, truncate_width};
 
 /// What the subcommands read from and write to.
 pub struct Ctx<'a> {
@@ -451,5 +452,425 @@ impl Ctx<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Expands `-` into the first whitespace-separated field of each stdin line, leaving
+    /// non-`-` post references verbatim.
+    fn post_refs(&mut self, args: &[String]) -> Result<Vec<String>, CliError> {
+        let mut refs = Vec::new();
+        for arg in args {
+            if arg != "-" {
+                refs.push(arg.clone());
+                continue;
+            }
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match self.stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if let Some(f) = line.split_whitespace().next() {
+                            refs.push(f.to_string());
+                        }
+                    }
+                    Err(e) => return Err(CliError::Failure(e.to_string())),
+                }
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Publishes a text post (arguments joined by spaces, or all of stdin when `-`).
+    pub async fn cmd_post(&mut self, args: &[String], dry: bool) -> Result<(), CliError> {
+        let raw = if args.len() == 1 && args[0] == "-" {
+            let mut buf = String::new();
+            self.stdin
+                .read_to_string(&mut buf)
+                .map_err(|e| CliError::Failure(e.to_string()))?;
+            buf
+        } else {
+            args.join(" ")
+        };
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err(CliError::Usage("post needs some text".into()));
+        }
+        bsky::validate_post_text(text).map_err(CliError::Failure)?;
+        let mut ev = AuditEvent {
+            action: "post".into(),
+            did: self.app.client.did.clone(),
+            handle: self.app.client.handle.clone(),
+            dry_run: dry,
+            detail: truncate_width(&collapse_ws(&sanitize(text)), 200),
+            ..Default::default()
+        };
+        if dry {
+            ev.ok = true;
+            self.record(ev);
+            let _ = writeln!(
+                self.out,
+                "[dry-run] would post ({} characters):\n{}",
+                bsky::post_grapheme_count(text),
+                sanitize(text)
+            );
+            return Ok(());
+        }
+        match self.app.client.post(text, None).await {
+            Ok(uri) => {
+                ev.ok = true;
+                ev.record = uri.clone();
+                self.record(ev);
+                let _ = writeln!(self.out, "posted {}", bsky::post_url(&uri));
+                Ok(())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                ev.error = msg.clone();
+                self.record(ev);
+                Err(CliError::Failure(msg))
+            }
+        }
+    }
+
+    /// Resolves an `at://` URI, `bsky.app` post link, or bare record key (for your own
+    /// posts) into an `at://<did>/app.bsky.feed.post/<rkey>` URI.
+    async fn resolve_post(&self, ref_: &str) -> Result<String, String> {
+        let r = ref_.trim();
+        let (mut actor, rkey) = if let Some(rest) = r.strip_prefix("at://") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() != 3
+                || parts[0].is_empty()
+                || parts[1] != bsky::POST_COLLECTION
+                || parts[2].is_empty()
+            {
+                return Err("not a post URI".into());
+            }
+            (parts[0].to_string(), parts[2])
+        } else if let Some(rest) = r.strip_prefix("https://") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() < 5
+                || parts[0] != "bsky.app"
+                || parts[1] != "profile"
+                || parts[2].is_empty()
+                || parts[3] != "post"
+                || parts[4].is_empty()
+            {
+                return Err("not a bsky.app post link".into());
+            }
+            (parts[2].to_string(), parts[4])
+        } else if !r.is_empty() && !r.contains(['/', ':']) {
+            (self.app.client.did.clone(), r)
+        } else {
+            return Err("expected an at:// URI, bsky.app link or record key".into());
+        };
+        if !actor.starts_with("did:") {
+            let p = self
+                .app
+                .client
+                .get_profile(&normalize_actor(&actor))
+                .await
+                .map_err(|e| e.to_string())?;
+            actor = p.did;
+        }
+        Ok(format!("at://{actor}/{}/{rkey}", bsky::POST_COLLECTION))
+    }
+
+    /// Resolves `ref_` and verifies that the post belongs to the logged-in account.
+    async fn post_uri(&self, ref_: &str) -> Result<String, String> {
+        let uri = self.resolve_post(ref_).await?;
+        let prefix = format!("at://{}/", self.app.client.did);
+        if !uri.starts_with(&prefix) {
+            return Err("that post isn't yours; only your own posts can be deleted".into());
+        }
+        Ok(uri)
+    }
+
+    /// Deletes your own posts given as `at://` URIs, `bsky.app` links, bare record keys,
+    /// or `-` (stdin).
+    pub async fn cmd_delete_post(&mut self, args: &[String], dry: bool) -> Result<(), CliError> {
+        let refs = self.post_refs(args)?;
+        if refs.is_empty() {
+            return Err(CliError::Usage(
+                "delete-post needs at least one post".into(),
+            ));
+        }
+        let mut failed = 0;
+        for ref_ in &refs {
+            if let Err(e) = self.delete_post(ref_, dry).await {
+                eprintln!("{}: {e}", sanitize(ref_));
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            return Err(CliError::Failure(format!(
+                "{failed} of {} failed",
+                refs.len()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn delete_post(&mut self, ref_: &str, dry: bool) -> Result<(), String> {
+        let mut ev = AuditEvent {
+            action: "delete-post".into(),
+            did: self.app.client.did.clone(),
+            handle: self.app.client.handle.clone(),
+            dry_run: dry,
+            detail: truncate_width(&sanitize(ref_), 200),
+            ..Default::default()
+        };
+        let result: Result<(), String> = async {
+            let uri = self.post_uri(ref_).await?;
+            ev.record = uri.clone();
+            if dry {
+                let _ = writeln!(
+                    self.out,
+                    "[dry-run] would delete post {}",
+                    bsky::post_url(&uri)
+                );
+                return Ok(());
+            }
+            self.app
+                .client
+                .delete_post(&uri)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = writeln!(self.out, "deleted post {}", bsky::post_url(&uri));
+            Ok(())
+        }
+        .await;
+        ev.ok = result.is_ok();
+        if let Err(e) = &result {
+            ev.error = e.clone();
+        }
+        self.record(ev);
+        result
+    }
+
+    /// Likes or unlikes posts given as `at://` URIs, `bsky.app` links, bare record keys,
+    /// or `-` (stdin).
+    pub async fn cmd_like(
+        &mut self,
+        cmd: &str,
+        args: &[String],
+        dry: bool,
+    ) -> Result<(), CliError> {
+        let refs = self.post_refs(args)?;
+        if refs.is_empty() {
+            return Err(CliError::Usage(format!("{cmd} needs at least one post")));
+        }
+        let mut failed = 0;
+        for ref_ in &refs {
+            if let Err(e) = self.like_post(cmd, ref_, dry).await {
+                eprintln!("{}: {e}", sanitize(ref_));
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            return Err(CliError::Failure(format!(
+                "{failed} of {} failed",
+                refs.len()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn like_post(&mut self, cmd: &str, ref_: &str, dry: bool) -> Result<(), String> {
+        let mut ev = AuditEvent {
+            action: cmd.into(),
+            did: self.app.client.did.clone(),
+            handle: self.app.client.handle.clone(),
+            dry_run: dry,
+            detail: truncate_width(&sanitize(ref_), 200),
+            ..Default::default()
+        };
+        let result: Result<(), String> = async {
+            let uri = self.resolve_post(ref_).await?;
+            let (post, like) = self
+                .app
+                .client
+                .get_post(&uri)
+                .await
+                .map_err(|e| e.to_string())?;
+            let prefix = if dry { "[dry-run] would " } else { "" };
+            let url = bsky::post_url(&uri);
+            match (cmd, like.is_empty()) {
+                ("like", false) => {
+                    ev.detail = "already liked".into();
+                    ev.record = like;
+                    let _ = writeln!(self.out, "already liked {url}");
+                    Ok(())
+                }
+                ("unlike", true) => {
+                    ev.detail = "not liked".into();
+                    let _ = writeln!(self.out, "you haven't liked {url}");
+                    Ok(())
+                }
+                ("like", true) => {
+                    let _ = writeln!(self.out, "{prefix}like {url}");
+                    if !dry {
+                        ev.record = self
+                            .app
+                            .client
+                            .like(&post)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                }
+                _ => {
+                    ev.record = like.clone();
+                    let _ = writeln!(self.out, "{prefix}unlike {url}");
+                    if !dry {
+                        self.app
+                            .client
+                            .unlike(&like)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        .await;
+        ev.ok = result.is_ok();
+        if let Err(e) = &result {
+            ev.error = e.clone();
+        }
+        self.record(ev);
+        result
+    }
+}
+
+#[derive(Serialize)]
+struct OwnPostLine<'a> {
+    #[serde(rename = "createdAt")]
+    created_at: &'a str,
+    rkey: &'a str,
+    text: &'a str,
+    uri: &'a str,
+}
+
+/// Prints up to `n` of your own posts, newest first, with the record key that `delete-post` accepts.
+pub async fn posts_list(
+    app: &App,
+    n: i64,
+    as_json: bool,
+    out: &mut dyn Write,
+    term_width: Option<usize>,
+) -> Result<(), bsky::Error> {
+    let mut cursor = String::new();
+    let mut printed = 0i64;
+    while printed < n {
+        let limit = (n - printed).clamp(1, 100) as usize;
+        let (items, next) = app.client.get_own_posts(&cursor, limit).await?;
+        if items.is_empty() {
+            break;
+        }
+        for it in &items {
+            if printed >= n {
+                break;
+            }
+            printed += 1;
+            let rkey = bsky::rkey(&it.uri);
+            if as_json {
+                let line = OwnPostLine {
+                    created_at: &it.post.created_at,
+                    rkey,
+                    text: &it.post.text,
+                    uri: &it.uri,
+                };
+                if let Ok(s) = serde_json::to_string(&line) {
+                    let _ = writeln!(out, "{}", store::audit::go_json(s));
+                }
+                continue;
+            }
+            let mut line = format!("{rkey:<14} {}", format_post(&it.post, Utc::now()));
+            if let Some(tw) = term_width {
+                line = truncate_width(&line, tw.saturating_sub(1));
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        if next.is_empty() {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bsky::Client;
+    use crate::store::{Audit, State};
+
+    fn test_ctx<'a>(stdin: &'a mut dyn BufRead, out: &'a mut dyn Write) -> Ctx<'a> {
+        let mut client = Client::new("http://127.0.0.1:1");
+        client.did = "did:me".into();
+        client.handle = "me.test".into();
+        let dir = tempfile::tempdir().unwrap().keep();
+        let app = App {
+            client,
+            state: State::new(dir.join("state.json")),
+            audit: Audit::new(dir.join("audit.jsonl")),
+        };
+        Ctx {
+            app,
+            stdin,
+            out,
+            stdout_is_tty: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_post_and_own_post_validation() {
+        let mut input = std::io::empty();
+        let mut out = Vec::new();
+        let ctx = test_ctx(&mut input, &mut out);
+
+        assert_eq!(
+            ctx.resolve_post("at://did:me/app.bsky.feed.post/abc")
+                .await
+                .unwrap(),
+            "at://did:me/app.bsky.feed.post/abc"
+        );
+        assert_eq!(
+            ctx.resolve_post("https://bsky.app/profile/did:other/post/xyz")
+                .await
+                .unwrap(),
+            "at://did:other/app.bsky.feed.post/xyz"
+        );
+        assert_eq!(
+            ctx.resolve_post("barekey").await.unwrap(),
+            "at://did:me/app.bsky.feed.post/barekey"
+        );
+        assert_eq!(
+            ctx.resolve_post("at://did:me/app.bsky.graph.block/abc")
+                .await
+                .unwrap_err(),
+            "not a post URI"
+        );
+        assert_eq!(
+            ctx.resolve_post("https://example.com/profile/did:me/post/abc")
+                .await
+                .unwrap_err(),
+            "not a bsky.app post link"
+        );
+        assert_eq!(
+            ctx.resolve_post("http://bad/url").await.unwrap_err(),
+            "expected an at:// URI, bsky.app link or record key"
+        );
+
+        assert_eq!(
+            ctx.post_uri("barekey").await.unwrap(),
+            "at://did:me/app.bsky.feed.post/barekey"
+        );
+        assert_eq!(
+            ctx.post_uri("at://did:other/app.bsky.feed.post/xyz")
+                .await
+                .unwrap_err(),
+            "that post isn't yours; only your own posts can be deleted"
+        );
     }
 }

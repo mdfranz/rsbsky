@@ -1,0 +1,40 @@
+{
+ "files": {},
+ "modes": {
+  "home/": "0o755"
+ },
+ "status": 0,
+ "stderr": "",
+ "stdout": "{\"createdAt\": \"2026-01-02T00:00:00Z\", \"rkey\": \"p1\", \"text\": \"first own post\", \"uri\": \"at://did:me/app.bsky.feed.post/p1\"}\n{\"createdAt\": \"2026-01-01T00:00:00Z\", \"rkey\": \"p2\", \"text\": \"second own post\", \"uri\": \"at://did:me/app.bsky.feed.post/p2\"}\n",
+ "trace": [
+  {
+   "auth": null,
+   "body": {
+    "identifier": "me.test",
+    "password": "pw"
+   },
+   "ctype": "application/json",
+   "method": "POST",
+   "path": "/xrpc/com.atproto.server.createSession",
+   "query": {}
+  },
+  {
+   "auth": "Bearer TOKEN",
+   "body": null,
+   "ctype": null,
+   "method": "GET",
+   "path": "/xrpc/app.bsky.feed.getAuthorFeed",
+   "query": {
+    "actor": [
+     "did:me"
+    ],
+    "filter": [
+     "posts_with_replies"
+    ],
+    "limit": [
+     "2"
+    ]
+   }
+  }
+ ]
+}

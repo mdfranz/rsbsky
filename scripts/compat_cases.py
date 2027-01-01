@@ -394,3 +394,31 @@ case("log_unicode_alignment", ["log"], env=NOCRED, files={"audit.jsonl": json.du
 
 # ---- the decisions leave a trail `log` can read back (Rust-written files must satisfy Go's reader)
 case("block_then_log_reads_back", ["block", "newbie"], routes=[P_NEW, create(BLOCK)], jsonl=False)
+
+# ---------------------------------------------------------------- Phase 6: posts & write commands
+OWN_POSTS_FEED = [
+    {"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": "did:me", "filter": "posts_with_replies"}, "body": {"feed": [
+        {"post": {"uri": "at://did:me/app.bsky.feed.post/p1", "cid": "c1",
+                  "author": {"did": "did:me", "handle": "me.test"},
+                  "record": {"text": "first own post", "createdAt": "2026-01-02T00:00:00Z"}}},
+        {"post": {"uri": "at://did:other/app.bsky.feed.post/rp", "cid": "crp",
+                  "author": {"did": "did:other", "handle": "other.test"},
+                  "record": {"text": "not mine", "createdAt": "2026-01-02T00:00:00Z"}},
+         "reason": {"$type": "app.bsky.feed.defs#reasonRepost", "by": {"did": "did:me", "handle": "me.test"}, "indexedAt": "2026-01-02T01:00:00Z"}},
+        {"post": {"uri": "at://did:me/app.bsky.feed.post/p2", "cid": "c2",
+                  "author": {"did": "did:me", "handle": "me.test"},
+                  "record": {"text": "second own post", "createdAt": "2026-01-01T00:00:00Z"}}},
+    ]}}
+]
+case("post_empty_text", ["post", "   "], env=NO_CREDS, cmp="status")
+case("post_dry_run", ["post", "--dry-run", "héllo", "world"])
+case("posts_json_ignores_bad_theme", ["posts", "--json", "-n", "2"], env={"BSKYBAN_THEME": "nope"}, routes=OWN_POSTS_FEED, jsonl=True)
+case("delete_post_not_yours", ["delete-post", "at://did:other/app.bsky.feed.post/rk9"])
+case("like_already_liked", ["like", "at://did:other/app.bsky.feed.post/rk1"], routes=[
+    {"path": "/xrpc/app.bsky.feed.getPosts", "q": {"uris": "at://did:other/app.bsky.feed.post/rk1"},
+     "body": {"posts": [{"uri": "at://did:other/app.bsky.feed.post/rk1", "cid": "c1", "viewer": {"like": "at://did:me/app.bsky.feed.like/l1"}}]}}
+])
+case("unlike_not_liked", ["unlike", "at://did:other/app.bsky.feed.post/rk1"], routes=[
+    {"path": "/xrpc/app.bsky.feed.getPosts", "q": {"uris": "at://did:other/app.bsky.feed.post/rk1"},
+     "body": {"posts": [{"uri": "at://did:other/app.bsky.feed.post/rk1", "cid": "c1", "viewer": {}}]}}
+])
