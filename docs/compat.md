@@ -132,5 +132,8 @@ Unlike Go, the TUI asks for alternate scroll mode (`ESC[?1007h`), so the wheel s
 ## Title row
 The TUI says `rsbsky` where Go says `bskyban`, and shows the short build commit at the right edge (`+` for uncommitted changes). State paths and `BSKYBAN_*` variables keep their names.
 
+## Status messages & motion
+Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Setting `BSKYBAN_MOTION=0` turns off UI animations: status messages clear after 3 seconds without dimming, and the `--fancy` new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `BSKYBAN_MOTION=0` and `NO_COLOR`).
+
 ## Temporary stubs
 No temporary command stubs remain; all CLI commands and TUI views from Phases 0-6 are implemented. One compatibility-matrix case remains deferred: `themes_preview_tty` (colour escapes differ between lipgloss and raw SGR; covered by unit tests).

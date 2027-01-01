@@ -561,6 +561,13 @@ pub async fn run(
                 None => std::future::pending().await,
             }
         };
+        let status_deadline = app.next_status_at(now).map(Instant::from_std);
+        let status_sleep = async {
+            match status_deadline {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
         let msgs: Vec<Msg> = tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => {
@@ -577,6 +584,7 @@ pub async fn run(
             _ = tick_or_pending(&mut refresh) => vec![Msg::RefreshTick],
             _ = spin.tick(), if app.needs_spin() => vec![Msg::SpinTick],
             _ = anim_sleep => { anim_at = None; vec![Msg::AnimTick] },
+            _ = status_sleep => vec![Msg::StatusTick],
             _ = sigterm.recv() => { quit = true; Vec::new() },
             _ = sighup.recv() => { quit = true; Vec::new() },
         };

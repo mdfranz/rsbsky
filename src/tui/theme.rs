@@ -52,6 +52,8 @@ pub struct Theme {
     pub sel_bg: Option<Color>,
     /// Fade ramp for freshly inserted posts, brightest first.
     pub fresh: Vec<Color>,
+    /// Brief pulse ramp for a freshly liked post's `♥`, brightest first.
+    pub like_pulse: Vec<Color>,
     /// False under NO_COLOR: every colour above is cleared but the fade ramp keeps its length.
     pub color: bool,
 }
@@ -71,12 +73,15 @@ fn pick(dark_bg: bool, dark: &str, light: &str) -> Option<Color> {
 
 const DARK_FRESH: [u8; 9] = [213, 177, 141, 105, 69, 61, 60, 59, 238];
 const LIGHT_FRESH: [u8; 9] = [201, 165, 129, 93, 63, 103, 145, 188, 252];
+const DARK_LIKE_PULSE: [u8; 3] = [213, 204, 196];
+const LIGHT_LIKE_PULSE: [u8; 3] = [198, 197, 160];
 
 fn ansi_theme(
     name: &'static str,
     sel_fg: Option<Color>,
     sel_bg: Option<Color>,
     fresh: Vec<Color>,
+    like_pulse: Vec<Color>,
 ) -> Theme {
     Theme {
         name,
@@ -90,6 +95,7 @@ fn ansi_theme(
         sel_fg,
         sel_bg,
         fresh,
+        like_pulse,
         color: true,
     }
 }
@@ -105,14 +111,16 @@ impl Theme {
                 Some(Color::Indexed(255)),
                 Some(Color::Indexed(236)),
                 idx(&DARK_FRESH),
+                idx(&DARK_LIKE_PULSE),
             ),
             "light" => ansi_theme(
                 "light",
                 Some(Color::Indexed(232)),
                 Some(Color::Indexed(254)),
                 idx(&LIGHT_FRESH),
+                idx(&LIGHT_LIKE_PULSE),
             ),
-            "ansi" => ansi_theme("ansi", None, None, idx(&[13, 5, 8])),
+            "ansi" => ansi_theme("ansi", None, None, idx(&[13, 5, 8]), idx(&[13, 9, 1])),
             "dracula" => Theme {
                 name: "dracula",
                 text: Some(hex("#f8f8f2")),
@@ -127,6 +135,7 @@ impl Theme {
                 fresh: ["#ff79c6", "#bd93f9", "#6272a4", "#44475a"]
                     .map(hex)
                     .to_vec(),
+                like_pulse: ["#ff92df", "#ff79c6", "#ff6e6e"].map(hex).to_vec(),
                 color: true,
             },
             "catppuccin" => Theme {
@@ -149,16 +158,29 @@ impl Theme {
                 .iter()
                 .map(|(d, l)| hex(if dark_bg { d } else { l }))
                 .collect(),
+                like_pulse: if dark_bg {
+                    ["#f5e0dc", "#f5c2e7", "#f38ba8"]
+                } else {
+                    ["#ea76cb", "#e64553", "#d20f39"]
+                }
+                .map(hex)
+                .to_vec(),
                 color: true,
             },
             _ => {
                 // auto: ANSI roles, adaptive selection and fade ramp
                 let fresh = if dark_bg { DARK_FRESH } else { LIGHT_FRESH };
+                let like_pulse = if dark_bg {
+                    DARK_LIKE_PULSE
+                } else {
+                    LIGHT_LIKE_PULSE
+                };
                 ansi_theme(
                     "auto",
                     Some(Color::Indexed(if dark_bg { 255 } else { 232 })),
                     Some(Color::Indexed(if dark_bg { 236 } else { 254 })),
                     idx(&fresh),
+                    idx(&like_pulse),
                 )
             }
         };
@@ -396,5 +418,18 @@ mod tests {
         assert!(!s.contains('\x1b'));
         assert!(s.starts_with("auto\n  4m Sample post @you.bsky.social\n▸ 4m Sample post"));
         assert_eq!(s.matches("fresh ").count(), 6);
+    }
+
+    #[test]
+    fn all_themes_have_like_pulse_ramp() {
+        for name in NAMES {
+            for dark_bg in [true, false] {
+                let t = Theme::named(name, dark_bg, true);
+                assert!(
+                    !t.like_pulse.is_empty(),
+                    "{name} dark_bg={dark_bg} missing like_pulse"
+                );
+            }
+        }
     }
 }

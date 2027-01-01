@@ -30,8 +30,14 @@ pub const PAGE_SIZE: usize = 50;
 pub const CHECK_PAGES: usize = 4;
 /// How long a newly inserted post stays highlighted in fancy mode.
 pub const FRESH_FOR: Duration = Duration::from_secs(2);
+/// How long a freshly liked post's heart pulses bright before settling to its normal colour.
+pub const LIKE_PULSE_FOR: Duration = Duration::from_millis(300);
 /// Redraw interval while a highlight fades.
 pub const ANIM_TICK: Duration = Duration::from_millis(80);
+/// How long a transient status message stays at full brightness before dimming (or clearing when motion is off).
+pub const STATUS_DIM_AFTER: Duration = Duration::from_secs(3);
+/// How long a dimmed status message stays visible before clearing (when motion is on).
+pub const STATUS_CLEAR_AFTER: Duration = Duration::from_secs(1);
 /// Lines of post text shown in the list.
 pub const PREVIEW_LINES: usize = 3;
 /// Lines of a quoted post shown in the list.
@@ -119,6 +125,8 @@ pub enum Msg {
     RefreshTick,
     /// The fancy-mode animation timer fired.
     AnimTick,
+    /// A transient status message reached its dim or clear deadline.
+    StatusTick,
     /// The spinner timer fired.
     SpinTick,
     Resize(u16, u16),
@@ -278,6 +286,8 @@ pub struct FeedApp {
 
     pub theme: Theme,
     pub fancy: bool,
+    /// Whether UI animations are enabled (disabled by `BSKYBAN_MOTION=0`).
+    pub motion: bool,
     /// Background check interval; zero turns checking off.
     pub refresh: Duration,
     pub me_did: String,
@@ -313,6 +323,8 @@ pub struct FeedApp {
     /// The last background check failed.
     pub refresh_err: Option<String>,
     pub fresh: HashMap<String, Instant>,
+    /// Post URIs whose like heart is currently pulsing bright.
+    pub like_pulses: HashMap<String, Instant>,
     pub animating: bool,
 
     // States that block automatic insertion once later phases add them (detail view,
@@ -345,6 +357,9 @@ pub struct FeedApp {
     pub pick_index: usize,
 
     pub status: String,
+    /// When `status` was set, if it is a transient message that should fade and clear.
+    /// `None` for empty status or sticky messages (confirmations, in-progress, pending-save).
+    pub status_at: Option<Instant>,
     pub err: Option<String>,
     pub width: u16,
     pub height: u16,
@@ -396,6 +411,7 @@ impl FeedApp {
             loading: true,
             theme,
             fancy,
+            motion: true,
             refresh,
             me_did: me_did.into(),
             me_handle: me_handle.into(),
@@ -418,6 +434,7 @@ impl FeedApp {
             apply_when_done: false,
             refresh_err: None,
             fresh: HashMap::new(),
+            like_pulses: HashMap::new(),
             animating: false,
             in_post: false,
             composing: false,
@@ -440,6 +457,7 @@ impl FeedApp {
             picking: None,
             pick_index: 0,
             status: String::new(),
+            status_at: None,
             err: None,
             width: 0,
             height: 0,
@@ -522,8 +540,98 @@ impl FeedApp {
         effects
     }
 
+    /// Sets a transient status message that dims after [`STATUS_DIM_AFTER`] and clears after
+    /// [`STATUS_CLEAR_AFTER`] (or clears directly at [`STATUS_DIM_AFTER`] when `!self.motion`).
+    pub(super) fn set_status(&mut self, msg: impl Into<String>, now: Now) {
+        self.status = msg.into();
+        self.status_at = if self.status.is_empty() {
+            None
+        } else {
+            Some(now.mono)
+        };
+    }
+
+    /// Sets a sticky status message (confirmations, in-progress, pending-save) that never times out.
+    pub(super) fn set_sticky_status(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_at = None;
+    }
+
+    /// Clears the status message and disarms any pending fade/clear timer.
+    pub(super) fn clear_status(&mut self) {
+        self.status.clear();
+        self.status_at = None;
+    }
+
+    /// Cancels a deferred quit after an action fails, clearing the quitting status message.
+    pub(super) fn cancel_quit(&mut self) {
+        if self.quitting {
+            self.quitting = false;
+            if self.status == "finishing action before quitting…" {
+                self.clear_status();
+            }
+        }
+    }
+
+    fn status_lifetime(&self) -> Duration {
+        if self.motion {
+            STATUS_DIM_AFTER + STATUS_CLEAR_AFTER
+        } else {
+            STATUS_DIM_AFTER
+        }
+    }
+
+    /// Whether `status` should be drawn at `now`.
+    pub fn status_visible(&self, now: Now) -> bool {
+        if self.status.is_empty() {
+            return false;
+        }
+        match self.status_at {
+            None => true,
+            Some(at) => now.mono.saturating_duration_since(at) < self.status_lifetime(),
+        }
+    }
+
+    /// Whether a transient status message is currently in its dimmed phase.
+    pub fn status_dimmed(&self, now: Now) -> bool {
+        if !self.motion || self.status.is_empty() {
+            return false;
+        }
+        self.status_at.is_some_and(|at| {
+            let age = now.mono.saturating_duration_since(at);
+            age >= STATUS_DIM_AFTER && age < STATUS_DIM_AFTER + STATUS_CLEAR_AFTER
+        })
+    }
+
+    /// Next instant at which the status display changes (dim or clear), or `None` when idle/sticky.
+    pub fn next_status_at(&self, now: Now) -> Option<Instant> {
+        if self.status.is_empty() {
+            return None;
+        }
+        let at = self.status_at?;
+        if self.motion {
+            let dim_at = at + STATUS_DIM_AFTER;
+            if now.mono < dim_at {
+                return Some(dim_at);
+            }
+            let clear_at = dim_at + STATUS_CLEAR_AFTER;
+            if now.mono < clear_at {
+                return Some(clear_at);
+            }
+        } else {
+            let clear_at = at + STATUS_DIM_AFTER;
+            if now.mono < clear_at {
+                return Some(clear_at);
+            }
+        }
+        Some(now.mono)
+    }
+
     /// Whether a spinner is on screen (so the runtime keeps its timer running).
     pub fn needs_spin(&self) -> bool {
+        if !self.motion {
+            return false;
+        }
         if self.loading || self.follow_loading || self.busy {
             return true;
         }
@@ -887,7 +995,7 @@ impl FeedApp {
 
     pub fn on_key(&mut self, key: KeyEvent, now: Now) -> Vec<Effect> {
         if self.composing {
-            return self.compose_key(key);
+            return self.compose_key(key, now);
         }
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
@@ -940,10 +1048,10 @@ impl FeedApp {
                 return self.like_key();
             }
             KeyCode::Char('o') if self.has_timeline => {
-                self.open_key();
+                self.open_key(now);
                 return Vec::new();
             }
-            KeyCode::Char('i') if self.has_timeline => return self.open_images(),
+            KeyCode::Char('i') if self.has_timeline => return self.open_images(now),
             KeyCode::Char('R') if self.has_timeline => {
                 let mut effects = self.refresh_key(now);
                 effects.extend(self.prefetch(now));
@@ -952,7 +1060,7 @@ impl FeedApp {
             KeyCode::Tab if self.tabs.len() > 1 => {
                 self.tab = (self.tab + 1) % self.tabs.len();
                 self.scroll = 0;
-                self.status.clear();
+                self.clear_status();
                 self.err = None;
                 return self.prefetch(now);
             }
@@ -988,16 +1096,16 @@ impl FeedApp {
             // allow idx == list.len() for the "All caught up" state
             self.idx = i.min(self.list.len());
             self.scroll = 0;
-            self.status.clear();
+            self.clear_status();
             self.err = None;
             return self.prefetch(now);
         }
         match code {
             KeyCode::Enter if self.has_timeline => {
-                self.open_key();
+                self.open_key(now);
                 return Vec::new();
             }
-            KeyCode::Char('U') => return self.undo_key(),
+            KeyCode::Char('U') => return self.undo_key(now),
             KeyCode::Char(c @ ('b' | 'f' | 'k' | 's')) => {
                 let Some(p) = self.subject() else {
                     return Vec::new();
@@ -1008,7 +1116,7 @@ impl FeedApp {
                     'k' => crate::store::KEPT,
                     _ => crate::store::SKIPPED,
                 };
-                return self.decide_key(p, decision);
+                return self.decide_key(p, decision, now);
             }
             _ => {}
         }
@@ -1038,7 +1146,7 @@ impl FeedApp {
                 None
             }
             KeyCode::Enter => {
-                self.open_key();
+                self.open_key(now);
                 None
             }
             KeyCode::Esc | KeyCode::Backspace => {
@@ -1047,10 +1155,10 @@ impl FeedApp {
                 self.ensure_visible();
                 None
             }
-            KeyCode::Char('U') => return self.undo_key(),
-            KeyCode::Char('d') => return self.delete_key(confirm),
+            KeyCode::Char('U') => return self.undo_key(now),
+            KeyCode::Char('d') => return self.delete_key(confirm, now),
             KeyCode::Char(c @ ('b' | 'f' | 'k')) => {
-                let effects = self.decision_key(c, confirm);
+                let effects = self.decision_key(c, confirm, now);
                 if !effects.is_empty() {
                     return effects;
                 }
@@ -1061,7 +1169,7 @@ impl FeedApp {
         if let Some(i) = target {
             self.cur = i.min(last);
             self.scroll = 0;
-            self.status.clear();
+            self.clear_status();
             self.err = None;
             self.ensure_visible();
         }
@@ -1074,13 +1182,14 @@ impl FeedApp {
     /// not been saved yet (retry first).
     fn quit_key(&mut self) -> Vec<Effect> {
         if self.pending.is_some() {
-            self.status =
-                "decision has not been saved; press r to retry saving before quitting".into();
+            self.set_sticky_status(
+                "decision has not been saved; press r to retry saving before quitting",
+            );
             return Vec::new();
         }
         if self.busy {
             self.quitting = true;
-            self.status = "finishing action before quitting…".into();
+            self.set_sticky_status("finishing action before quitting…");
             return Vec::new();
         }
         vec![Effect::Quit]
@@ -1105,7 +1214,7 @@ impl FeedApp {
         });
         self.scroll = 0;
         self.err = None;
-        self.status.clear();
+        self.clear_status();
         self.load_follows()
     }
 
@@ -1147,7 +1256,7 @@ impl FeedApp {
                 b.loaded && !b.cursor.is_empty() && b.selected + 2 >= b.accounts.len()
             };
             self.scroll = 0;
-            self.status.clear();
+            self.clear_status();
             self.err = None;
             let mut effects = self.prefetch(now);
             if need_more {
@@ -1194,26 +1303,26 @@ impl FeedApp {
     }
 
     /// `o` / Enter: offer the selected post's links.
-    fn open_key(&mut self) {
+    fn open_key(&mut self, now: Now) {
         let Some(it) = self.selected() else {
             return;
         };
         let links = post_links(&it);
         if links.is_empty() {
-            self.status = "nothing to open".into();
+            self.set_status("nothing to open", now);
             return;
         }
         self.picking = Some(links);
         self.pick_index = 0;
-        self.status.clear();
+        self.clear_status();
         self.err = None;
     }
 
     /// `i`: open the selected post's images in the browser.
-    fn open_images(&mut self) -> Vec<Effect> {
+    fn open_images(&mut self, now: Now) -> Vec<Effect> {
         let urls = self.selected().map(|it| it.post.images).unwrap_or_default();
         if urls.is_empty() {
-            self.status = "this post has no images".into();
+            self.set_status("this post has no images", now);
             return Vec::new();
         }
         let status = format!("opened {} image(s) in your browser", urls.len());
@@ -1292,7 +1401,7 @@ impl FeedApp {
         }
         if self.follow_loading {
             if manual {
-                self.status = "still loading the timeline".into();
+                self.set_sticky_status("still loading the timeline");
             }
             return Vec::new();
         }
@@ -1300,7 +1409,7 @@ impl FeedApp {
             if manual {
                 // a check is already running: show its result as soon as it lands
                 self.apply_when_done = true;
-                self.status = "checking for new posts…".into();
+                self.set_sticky_status("checking for new posts…");
             }
             return Vec::new();
         }
@@ -1312,7 +1421,7 @@ impl FeedApp {
             .collect();
         self.checking = true;
         if manual {
-            self.status = "checking for new posts…".into();
+            self.set_sticky_status("checking for new posts…");
         }
         let id = self.id();
         self.check_req = Some(id);
@@ -1324,12 +1433,12 @@ impl FeedApp {
     fn apply_pending(&mut self, now: Now) -> Vec<Effect> {
         let n = self.new_posts.len();
         if n == 0 {
-            self.status = "no new posts".into();
+            self.set_status("no new posts", now);
             return Vec::new();
         }
         let at_top = self.cur == 0 && self.list_top == 0 && !self.in_post;
         let mut items = std::mem::take(&mut self.new_posts);
-        if self.fancy {
+        if self.fancy && self.motion {
             for it in &items {
                 self.fresh.insert(it.key(), now.mono);
             }
@@ -1340,15 +1449,15 @@ impl FeedApp {
             self.cur += n;
             self.list_top += n;
         }
-        self.status = if n == 1 {
+        let mut status = if n == 1 {
             "1 new post".into()
         } else {
             format!("{n} new posts")
         };
         if self.new_gap {
-            self.status
-                .push_str(" (more arrived than could be fetched; the newest are shown)");
+            status.push_str(" (more arrived than could be fetched; the newest are shown)");
         }
+        self.set_status(status, now);
         self.new_gap = false;
         self.ensure_visible();
         let mut effects = self.schedule_anim();
@@ -1356,16 +1465,35 @@ impl FeedApp {
         effects
     }
 
-    fn schedule_anim(&mut self) -> Vec<Effect> {
-        if self.fresh.is_empty() || self.animating {
+    pub(super) fn schedule_anim(&mut self) -> Vec<Effect> {
+        if !self.motion || (self.fresh.is_empty() && self.like_pulses.is_empty()) || self.animating
+        {
             return Vec::new();
         }
         self.animating = true;
         vec![Effect::ScheduleAnim]
     }
 
+    /// Bright highlight colour for a freshly liked post's `♥`, or `None` once settled.
+    pub fn like_pulse_color(&self, uri: &str, now: Now) -> Option<ratatui::style::Color> {
+        if !self.motion || !self.theme.color || self.theme.like_pulse.is_empty() {
+            return None;
+        }
+        let t = self.like_pulses.get(uri)?;
+        let age = now.mono.saturating_duration_since(*t);
+        if age >= LIKE_PULSE_FOR {
+            return None;
+        }
+        let n = self.theme.like_pulse.len();
+        let i = ((age.as_millis() * n as u128) / LIKE_PULSE_FOR.as_millis()) as usize;
+        Some(self.theme.like_pulse[i.min(n - 1)])
+    }
+
     /// Highlight style for a post inserted at `t`, or `None` once it has faded.
     pub fn fresh_color(&self, key: &str, now: Now) -> Option<ratatui::style::Color> {
+        if !self.motion {
+            return None;
+        }
         let t = self.fresh.get(key)?;
         let age = now.mono.saturating_duration_since(*t);
         if age >= FRESH_FOR || self.theme.fresh.is_empty() || !self.theme.color {
@@ -1378,9 +1506,11 @@ impl FeedApp {
 
     /// Whether `key` is still inside its highlight window (even if the theme has no colour).
     pub fn is_fresh(&self, key: &str, now: Now) -> bool {
-        self.fresh
-            .get(key)
-            .is_some_and(|t| now.mono.saturating_duration_since(*t) < FRESH_FOR)
+        self.motion
+            && self
+                .fresh
+                .get(key)
+                .is_some_and(|t| now.mono.saturating_duration_since(*t) < FRESH_FOR)
     }
 
     // ------------------------------------------------------------------ results
@@ -1424,7 +1554,17 @@ impl FeedApp {
                 self.animating = false;
                 self.fresh
                     .retain(|_, t| now.mono.saturating_duration_since(*t) < FRESH_FOR);
+                self.like_pulses
+                    .retain(|_, t| now.mono.saturating_duration_since(*t) < LIKE_PULSE_FOR);
                 self.schedule_anim()
+            }
+            Msg::StatusTick => {
+                if let Some(at) = self.status_at
+                    && now.mono.saturating_duration_since(at) >= self.status_lifetime()
+                {
+                    self.clear_status();
+                }
+                Vec::new()
             }
             Msg::RefreshTick => self.start_check(false),
             Msg::Profile { did, req, result } => {
@@ -1474,8 +1614,8 @@ impl FeedApp {
                 Vec::new()
             }
             Msg::Act(msg) => self.apply_act(*msg, now),
-            Msg::Posted(msg) => self.apply_posted(*msg),
-            Msg::Liked(msg) => self.apply_liked(*msg),
+            Msg::Posted(msg) => self.apply_posted(*msg, now),
+            Msg::Liked(msg) => self.apply_liked(*msg, now),
             Msg::Deleted(msg) => self.apply_deleted(*msg, now),
             Msg::Paste(text) => {
                 if self.composing && !self.busy {
@@ -1507,7 +1647,7 @@ impl FeedApp {
                 err_prefix,
             } => {
                 match result {
-                    Ok(()) => self.status = status,
+                    Ok(()) => self.set_status(status, now),
                     Err(e) => self.err = Some(format!("{err_prefix}: {e}")),
                 }
                 Vec::new()
@@ -1517,6 +1657,9 @@ impl FeedApp {
                     return Vec::new(); // stale: superseded or already answered
                 }
                 self.page_req = None;
+                if self.follow_loading && self.status == "still loading the timeline" {
+                    self.clear_status();
+                }
                 self.follow_loading = false;
                 self.more_busy = false;
                 match result {
@@ -1573,7 +1716,7 @@ impl FeedApp {
                     })));
                 }
                 if manual {
-                    self.status.clear();
+                    self.clear_status();
                     self.err = Some(format!("refresh: {e}"));
                 } else {
                     self.refresh_err = Some(e);
@@ -4662,5 +4805,499 @@ mod tests {
             a.hint_items(),
             ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
         );
+    }
+
+    #[test]
+    fn transient_status_dims_at_3s_and_clears_at_4s() {
+        let mut a = loaded(3);
+        let t0 = Now::current();
+        assert_eq!(a.next_status_at(t0), None, "idle app schedules no timer");
+
+        // Trigger a transient status ("no new posts").
+        let id = check_id(&a.on_key(key(KeyCode::Char('R')), t0));
+        assert_eq!(a.status, "checking for new posts…");
+        assert_eq!(a.status_at, None, "in-progress message is sticky");
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: true,
+                result: Ok(outcome(&[], false)),
+            },
+            t0,
+        );
+        assert_eq!(a.status, "no new posts");
+        assert!(a.status_visible(t0) && !a.status_dimmed(t0));
+        assert_eq!(a.next_status_at(t0), Some(t0.mono + STATUS_DIM_AFTER));
+
+        let t2 = t0.plus(Duration::from_secs(2));
+        assert!(a.status_visible(t2) && !a.status_dimmed(t2));
+        assert_eq!(a.next_status_at(t2), Some(t0.mono + STATUS_DIM_AFTER));
+
+        // At 3s: dims, remains visible, next deadline is 4s.
+        let t3 = t0.plus(STATUS_DIM_AFTER);
+        a.on_msg(Msg::StatusTick, t3);
+        assert_eq!(a.status, "no new posts");
+        assert!(a.status_visible(t3) && a.status_dimmed(t3));
+        assert_eq!(
+            a.next_status_at(t3),
+            Some(t0.mono + STATUS_DIM_AFTER + STATUS_CLEAR_AFTER)
+        );
+
+        // At 4s: clears and disarms timer.
+        let t4 = t0.plus(STATUS_DIM_AFTER + STATUS_CLEAR_AFTER);
+        a.on_msg(Msg::StatusTick, t4);
+        assert!(a.status.is_empty());
+        assert_eq!(a.status_at, None);
+        assert!(!a.status_visible(t4) && !a.status_dimmed(t4));
+        assert_eq!(a.next_status_at(t4), None);
+
+        // Navigating clears an active transient status and disarms the timer.
+        a.set_status("liked", t4);
+        assert_eq!(a.next_status_at(t4), Some(t4.mono + STATUS_DIM_AFTER));
+        a.on_key(key(KeyCode::Down), t4);
+        assert!(a.status.is_empty());
+        assert_eq!(a.status_at, None);
+        assert_eq!(a.next_status_at(t4), None);
+    }
+
+    #[test]
+    fn newer_status_restarts_timer_and_restores_brightness() {
+        let mut a = loaded(2);
+        let t0 = Now::current();
+        a.set_status("liked", t0);
+
+        let t_dim = t0.plus(STATUS_DIM_AFTER + Duration::from_millis(500));
+        assert!(a.status_visible(t_dim) && a.status_dimmed(t_dim));
+
+        // A newer message restarts the timer from t_dim and restores full brightness.
+        a.set_status("deleted post", t_dim);
+        assert!(a.status_visible(t_dim) && !a.status_dimmed(t_dim));
+        assert_eq!(a.next_status_at(t_dim), Some(t_dim.mono + STATUS_DIM_AFTER));
+
+        // Still visible and bright past the original message's clear deadline.
+        let t_old_clear = t0.plus(STATUS_DIM_AFTER + STATUS_CLEAR_AFTER + Duration::from_millis(1));
+        a.on_msg(Msg::StatusTick, t_old_clear);
+        assert_eq!(a.status, "deleted post");
+        assert!(a.status_visible(t_old_clear) && !a.status_dimmed(t_old_clear));
+
+        let t_new_dim = t_dim.plus(STATUS_DIM_AFTER);
+        a.on_msg(Msg::StatusTick, t_new_dim);
+        assert!(a.status_visible(t_new_dim) && a.status_dimmed(t_new_dim));
+
+        let t_new_clear = t_dim.plus(STATUS_DIM_AFTER + STATUS_CLEAR_AFTER);
+        a.on_msg(Msg::StatusTick, t_new_clear);
+        assert!(a.status.is_empty() && a.next_status_at(t_new_clear).is_none());
+    }
+
+    #[test]
+    fn motion_off_clears_without_dimming_and_disables_animations() {
+        let mut a = app();
+        a.motion = false;
+        let t0 = Now::current();
+
+        // Spinner disabled even while loading.
+        assert!(a.follow_loading);
+        assert!(!a.needs_spin());
+
+        let eff = a.start();
+        let Effect::LoadPage { id, .. } = eff[0].clone() else {
+            panic!()
+        };
+        a.on_msg(
+            Msg::Page {
+                id,
+                result: Ok((vec![item("old0", "")], String::new())),
+            },
+            t0,
+        );
+        a.on_msg(
+            Msg::CandidatesLoaded {
+                result: Ok((Vec::new(), Some(HashMap::new()))),
+            },
+            t0,
+        );
+
+        // Fancy refresh does not populate `fresh` or schedule animation ticks.
+        let id = check_id(&a.on_msg(Msg::RefreshTick, t0));
+        let eff = a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(outcome(&["new0"], false)),
+            },
+            t0,
+        );
+        assert!(a.fresh.is_empty());
+        assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+        assert!(!a.is_fresh(&item("new0", "").key(), t0));
+        assert_eq!(a.fresh_color(&item("new0", "").key(), t0), None);
+        assert_eq!(a.status, "1 new post");
+
+        // Status never dims and clears directly at 3s.
+        let t_before = t0.plus(STATUS_DIM_AFTER - Duration::from_millis(1));
+        assert!(a.status_visible(t_before) && !a.status_dimmed(t_before));
+        assert_eq!(a.next_status_at(t_before), Some(t0.mono + STATUS_DIM_AFTER));
+
+        let t3 = t0.plus(STATUS_DIM_AFTER);
+        assert!(!a.status_dimmed(t3));
+        a.on_msg(Msg::StatusTick, t3);
+        assert!(a.status.is_empty());
+        assert_eq!(a.status_at, None);
+        assert_eq!(a.next_status_at(t3), None);
+    }
+
+    #[test]
+    fn errors_confirmations_in_progress_and_pending_save_never_timeout() {
+        let t0 = Now::current();
+        let t60 = t0.plus(Duration::from_secs(60));
+
+        // In-progress: "still loading the timeline"
+        let mut loading_app = app();
+        loading_app.on_key(key(KeyCode::Char('R')), t0);
+        assert_eq!(loading_app.status, "still loading the timeline");
+        assert_eq!(loading_app.next_status_at(t0), None);
+        loading_app.on_msg(Msg::StatusTick, t60);
+        assert_eq!(loading_app.status, "still loading the timeline");
+
+        // In-progress: "checking for new posts…"
+        let mut a = loaded(2);
+        a.items[0].author.viewer.following = "at://did:me/app.bsky.graph.follow/f1".into();
+        a.items[1].author.did = "did:me".into();
+        a.on_key(key(KeyCode::Char('R')), t0);
+        assert_eq!(a.status, "checking for new posts…");
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(Msg::StatusTick, t60);
+        assert_eq!(a.status, "checking for new posts…");
+        a.checking = false;
+
+        // Error stays untouched.
+        a.err = Some("network boom".into());
+        a.on_msg(Msg::StatusTick, t60);
+        assert_eq!(a.err.as_deref(), Some("network boom"));
+
+        // Confirmations: unfollow (`u`), block followed (`b`), delete own post (`d`).
+        a.on_key(key(KeyCode::Char('u')), t0);
+        assert!(a.status.starts_with("Unfollow "));
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(Msg::StatusTick, t60);
+        assert!(a.status.starts_with("Unfollow "));
+
+        a.on_key(key(KeyCode::Char('b')), t0);
+        assert!(a.status.contains("Press b again to block them."));
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(Msg::StatusTick, t60);
+        assert!(a.status.contains("Press b again to block them."));
+
+        a.on_key(key(KeyCode::Down), t0);
+        a.on_key(key(KeyCode::Char('d')), t0);
+        assert_eq!(a.status, "Press d again to delete this post.");
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(Msg::StatusTick, t60);
+        assert_eq!(a.status, "Press d again to delete this post.");
+
+        // Pending-save warning (`action completed; decision has not been saved` and quit prompt).
+        a.pending = Some(crate::tui::actions::ActMsg {
+            undo: UndoEntry {
+                tab: TabId::Following,
+                idx: 0,
+                profile: a.items[0].author.clone(),
+                decision: crate::store::KEPT.into(),
+                record: String::new(),
+                prev: None,
+            },
+            is_undo: false,
+            is_unfollow: false,
+            new_uri: String::new(),
+            lifted: false,
+            err: None,
+        });
+        a.set_sticky_status("action completed; decision has not been saved");
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(Msg::StatusTick, t60);
+        assert_eq!(a.status, "action completed; decision has not been saved");
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert_eq!(
+            a.status,
+            "decision has not been saved; press r to retry saving before quitting"
+        );
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(Msg::StatusTick, t60);
+        assert_eq!(
+            a.status,
+            "decision has not been saved; press r to retry saving before quitting"
+        );
+
+        // In-progress quitting while busy.
+        a.pending = None;
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert_eq!(a.status, "finishing action before quitting…");
+        assert_eq!(a.next_status_at(t0), None);
+        a.on_msg(Msg::StatusTick, t60);
+        assert_eq!(a.status, "finishing action before quitting…");
+    }
+
+    #[test]
+    fn like_pulse_steps_and_stops_timer_on_success_only() {
+        let mut a = loaded(2);
+        let t0 = Now::current();
+        let target = a.items[0].clone();
+
+        // Already-liked post loaded from a page does not pulse.
+        let mut preliked = item("pre", "");
+        preliked.like = "at://did:me/app.bsky.feed.like/existing".into();
+        a.items.push(preliked.clone());
+        assert_eq!(a.like_pulse_color(&preliked.uri, t0), None);
+        assert!(a.like_pulses.is_empty());
+
+        // Failed like does not pulse.
+        let eff = a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: target.clone(),
+                like: String::new(),
+                unlike: false,
+                err: Some("boom".into()),
+            })),
+            t0,
+        );
+        assert!(a.like_pulses.is_empty());
+        assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+
+        // Successful like starts pulse and schedules animation timer.
+        let eff = a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: target.clone(),
+                like: "at://did:me/app.bsky.feed.like/new1".into(),
+                unlike: false,
+                err: None,
+            })),
+            t0,
+        );
+        assert!(a.animating);
+        assert!(eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+        assert_eq!(
+            a.like_pulse_color(&target.uri, t0),
+            Some(a.theme.like_pulse[0])
+        );
+        assert_eq!(
+            a.like_pulse_color(&target.uri, t0.plus(Duration::from_millis(100))),
+            Some(a.theme.like_pulse[1])
+        );
+        assert_eq!(
+            a.like_pulse_color(&target.uri, t0.plus(Duration::from_millis(200))),
+            Some(a.theme.like_pulse[2])
+        );
+
+        // Mid-pulse AnimTick keeps timer running.
+        let eff = a.on_msg(Msg::AnimTick, t0.plus(Duration::from_millis(160)));
+        assert_eq!(eff, [Effect::ScheduleAnim]);
+        assert!(a.animating);
+
+        // End of pulse clears state and stops the timer.
+        let t_end = t0.plus(LIKE_PULSE_FOR);
+        let eff = a.on_msg(Msg::AnimTick, t_end);
+        assert!(eff.is_empty());
+        assert!(!a.animating);
+        assert!(a.like_pulses.is_empty());
+        assert_eq!(a.like_pulse_color(&target.uri, t_end), None);
+
+        // Unlike never pulses and cancels any active pulse.
+        a.like_pulses.insert(target.uri.clone(), t_end.mono);
+        let eff = a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: a.items[0].clone(),
+                like: String::new(),
+                unlike: true,
+                err: None,
+            })),
+            t_end,
+        );
+        assert!(a.like_pulses.is_empty());
+        assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+    }
+
+    #[test]
+    fn like_pulse_disabled_by_motion_off_and_no_color() {
+        let t0 = Now::current();
+        for (motion, color) in [(false, true), (true, false)] {
+            let mut a = loaded(1);
+            a.motion = motion;
+            a.theme = Theme::named("dark", true, color);
+            let target = a.items[0].clone();
+            let eff = a.on_msg(
+                Msg::Liked(Box::new(LikedMsg {
+                    item: target.clone(),
+                    like: "at://did:me/app.bsky.feed.like/l1".into(),
+                    unlike: false,
+                    err: None,
+                })),
+                t0,
+            );
+            assert!(a.like_pulses.is_empty(), "motion={motion} color={color}");
+            assert!(!a.animating, "motion={motion} color={color}");
+            assert!(!eff.iter().any(|e| matches!(e, Effect::ScheduleAnim)));
+            assert_eq!(a.like_pulse_color(&target.uri, t0), None);
+        }
+    }
+
+    #[test]
+    fn page_load_clears_still_loading_status_only() {
+        let t0 = Now::current();
+
+        // Ok page load clears "still loading the timeline".
+        let mut a = app();
+        let eff = a.start();
+        let Effect::LoadPage { id, .. } = eff[0].clone() else {
+            panic!()
+        };
+        a.on_key(key(KeyCode::Char('R')), t0);
+        assert_eq!(a.status, "still loading the timeline");
+        a.on_msg(
+            Msg::Page {
+                id,
+                result: Ok((vec![item("p0", "")], String::new())),
+            },
+            t0,
+        );
+        assert!(!a.follow_loading);
+        assert!(a.status.is_empty());
+
+        // Err page load also clears "still loading the timeline".
+        let mut b = app();
+        let eff = b.start();
+        let Effect::LoadPage { id, .. } = eff[0].clone() else {
+            panic!()
+        };
+        b.on_key(key(KeyCode::Char('R')), t0);
+        assert_eq!(b.status, "still loading the timeline");
+        b.on_msg(
+            Msg::Page {
+                id,
+                result: Err("page boom".into()),
+            },
+            t0,
+        );
+        assert!(!b.follow_loading);
+        assert!(b.status.is_empty());
+        assert_eq!(b.err.as_deref(), Some("page boom"));
+
+        // Unrelated status is preserved when page finishes loading.
+        let mut c = app();
+        let eff = c.start();
+        let Effect::LoadPage { id, .. } = eff[0].clone() else {
+            panic!()
+        };
+        c.set_sticky_status("something else");
+        c.on_msg(
+            Msg::Page {
+                id,
+                result: Ok((vec![item("p0", "")], String::new())),
+            },
+            t0,
+        );
+        assert!(!c.follow_loading);
+        assert_eq!(c.status, "something else");
+    }
+
+    #[test]
+    fn failed_actions_clear_quitting_status_and_delete_confirm() {
+        let t0 = Now::current();
+
+        // Act failure
+        let mut a = loaded(1);
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Act(Box::new(ActMsg {
+                undo: UndoEntry {
+                    tab: TabId::Following,
+                    idx: 0,
+                    profile: a.items[0].author.clone(),
+                    decision: crate::store::KEPT.into(),
+                    record: String::new(),
+                    prev: None,
+                },
+                is_undo: false,
+                is_unfollow: false,
+                new_uri: String::new(),
+                lifted: false,
+                err: Some("act boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("act boom"));
+
+        // Posted failure
+        let mut a = loaded(1);
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Posted(Box::new(PostedMsg {
+                text: "draft".into(),
+                uri: String::new(),
+                reply: None,
+                quote: None,
+                repost: false,
+                err: Some("post boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("post boom"));
+
+        // Liked failure
+        let mut a = loaded(1);
+        let target = a.items[0].clone();
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Liked(Box::new(LikedMsg {
+                item: target,
+                like: String::new(),
+                unlike: false,
+                err: Some("like boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("like boom"));
+
+        // Deleted failure (with q pressed while busy)
+        let mut a = loaded(1);
+        a.items[0].author.did = "did:me".into();
+        let own = a.items[0].clone();
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('q')), t0);
+        assert!(a.quitting && a.status == "finishing action before quitting…");
+        a.on_msg(
+            Msg::Deleted(Box::new(DeletedMsg {
+                item: own.clone(),
+                err: Some("delete boom".into()),
+            })),
+            t0,
+        );
+        assert!(!a.quitting && a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("delete boom"));
+
+        // Confirming `d` clears the confirmation prompt before the request runs.
+        a.on_key(key(KeyCode::Char('d')), t0);
+        assert_eq!(a.status, "Press d again to delete this post.");
+        let eff = a.on_key(key(KeyCode::Char('d')), t0);
+        assert!(matches!(eff.as_slice(), [Effect::DeletePost(_)]));
+        assert!(a.status.is_empty());
+        a.on_msg(
+            Msg::Deleted(Box::new(DeletedMsg {
+                item: own,
+                err: Some("delete boom 2".into()),
+            })),
+            t0,
+        );
+        assert!(a.status.is_empty());
+        assert_eq!(a.err.as_deref(), Some("delete boom 2"));
     }
 }

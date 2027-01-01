@@ -210,41 +210,44 @@ impl FeedApp {
     }
 
     /// `b`, `f` and `k`. Blocking someone you follow asks for a second press first.
-    pub(super) fn decision_key(&mut self, key: char, confirm: &str) -> Vec<Effect> {
+    pub(super) fn decision_key(&mut self, key: char, confirm: &str, now: Now) -> Vec<Effect> {
         let Some(p) = self.acting_subject() else {
             return Vec::new();
         };
         match key {
-            'k' => self.decide_key(p, store::KEPT),
-            'f' => self.decide_key(p, store::FOLLOWED),
+            'k' => self.decide_key(p, store::KEPT, now),
+            'f' => self.decide_key(p, store::FOLLOWED, now),
             _ => {
                 if p.did == self.me_did {
-                    self.status = "that's you".into();
+                    self.set_status("that's you", now);
                     return Vec::new();
                 }
                 if !p.viewer.following.is_empty() && confirm != p.did {
                     self.confirm = p.did.clone();
-                    self.status = format!("You follow @{}. Press b again to block them.", p.handle);
+                    self.set_sticky_status(format!(
+                        "You follow @{}. Press b again to block them.",
+                        p.handle
+                    ));
                     return Vec::new();
                 }
-                self.decide_key(p, store::BLOCKED)
+                self.decide_key(p, store::BLOCKED, now)
             }
         }
     }
 
     /// Applies `decision` to `p`, unless that is already recorded.
-    pub(super) fn decide_key(&mut self, p: Profile, decision: &str) -> Vec<Effect> {
+    pub(super) fn decide_key(&mut self, p: Profile, decision: &str, now: Now) -> Vec<Effect> {
         if self
             .state
             .entries
             .get(&p.did)
             .is_some_and(|e| e.decision == decision)
         {
-            self.status = format!("@{} is already {decision}", p.handle);
+            self.set_status(format!("@{} is already {decision}", p.handle), now);
             return Vec::new();
         }
         if decision == store::FOLLOWED && !p.viewer.following.is_empty() {
-            self.status = format!("you already follow @{}", p.handle);
+            self.set_status(format!("you already follow @{}", p.handle), now);
             return Vec::new();
         }
         self.decide(p, decision)
@@ -301,7 +304,7 @@ impl FeedApp {
         let want = format!("unfollow:{}", p.did);
         if confirm != want {
             self.confirm = want;
-            self.status = format!("Unfollow @{}? Press u again to confirm.", p.handle);
+            self.set_sticky_status(format!("Unfollow @{}? Press u again to confirm.", p.handle));
             return Vec::new();
         }
         let mut record = p.viewer.following.clone();
@@ -323,15 +326,15 @@ impl FeedApp {
             prev: None,
         };
         self.start_busy();
-        self.status.clear();
+        self.clear_status();
         vec![Effect::Act(Box::new(ActRequest::Unfollow(entry)))]
     }
 
     /// `U`: reverts the latest decision made on the current tab.
-    pub(super) fn undo_key(&mut self) -> Vec<Effect> {
+    pub(super) fn undo_key(&mut self, now: Now) -> Vec<Effect> {
         let active = self.active();
         let Some(at) = self.history.iter().rposition(|h| h.tab == active) else {
-            self.status = "nothing to undo".into();
+            self.set_status("nothing to undo", now);
             return Vec::new();
         };
         let e = self.history.remove(at);
@@ -370,7 +373,7 @@ impl FeedApp {
                 self.invalidate_profile(&did);
             }
             effects.push(self.audit_effect(self.audit_event(&msg)));
-            self.quitting = false; // show the failure before allowing another quit
+            self.cancel_quit(); // show the failure before allowing another quit
             return effects;
         }
         let saved = if msg.is_unfollow {
@@ -402,7 +405,7 @@ impl FeedApp {
             self.pending = Some(msg.clone());
             self.quitting = false;
             self.err = Some(text.clone());
-            self.status = "action completed; decision has not been saved".into();
+            self.set_sticky_status("action completed; decision has not been saved");
             let mut ev = self.audit_event(&msg);
             ev.ok = false;
             ev.error = text;
@@ -423,7 +426,7 @@ impl FeedApp {
             if let Some(ProfileSlot::Loaded(p)) = self.profiles.get_mut(&did) {
                 p.viewer.following.clear();
             }
-            self.status = format!("unfollowed @{}", e.profile.handle);
+            self.set_status(format!("unfollowed @{}", e.profile.handle), now);
         } else if msg.is_undo {
             self.records.remove(&did);
             if !msg.new_uri.is_empty() {
@@ -443,7 +446,10 @@ impl FeedApp {
             if e.tab == TabId::Candidates && self.active() == TabId::Candidates {
                 self.idx = e.idx;
             }
-            self.status = format!("undid {} for @{}", e.decision, e.profile.handle);
+            self.set_status(
+                format!("undid {} for @{}", e.decision, e.profile.handle),
+                now,
+            );
         } else {
             self.records.remove(&did);
             if is_remote(&e.decision) {
@@ -456,7 +462,7 @@ impl FeedApp {
                 self.idx = e.idx + 1;
                 self.scroll = 0;
             }
-            self.status = format!("{} @{}", e.decision, e.profile.handle);
+            self.set_status(format!("{} @{}", e.decision, e.profile.handle), now);
         }
         self.invalidate_profile(&did);
         self.err = None;

@@ -295,17 +295,17 @@ impl FeedApp {
         self.composing = true;
         self.reply_to = reply_to;
         self.quoting = quoting;
-        self.status.clear();
+        self.clear_status();
         self.err = None;
         self.input.clear();
     }
 
     /// Handles keys while the composer is open: `Enter` publishes, `Esc` cancels.
-    pub(super) fn compose_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    pub(super) fn compose_key(&mut self, key: KeyEvent, now: Now) -> Vec<Effect> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.busy {
                 self.quitting = true;
-                self.status = "finishing action before quitting…".into();
+                self.set_sticky_status("finishing action before quitting…");
                 return Vec::new();
             }
             return vec![Effect::Quit];
@@ -330,7 +330,7 @@ impl FeedApp {
                         self.composing = false;
                         self.quoting = None;
                         self.err = None;
-                        self.status = "you already reposted this post".into();
+                        self.set_status("you already reposted this post", now);
                         return Vec::new();
                     }
                     let quote = q.ref_();
@@ -360,7 +360,7 @@ impl FeedApp {
     }
 
     /// Records the outcome of a finished post, reply, quote post, or plain repost.
-    pub fn apply_posted(&mut self, msg: PostedMsg) -> Vec<Effect> {
+    pub fn apply_posted(&mut self, msg: PostedMsg, now: Now) -> Vec<Effect> {
         self.busy = false;
         let mut ev = AuditEvent {
             action: "post".into(),
@@ -387,7 +387,7 @@ impl FeedApp {
         if let Some(err) = &msg.err {
             ev.error = err.clone();
             self.err = Some(err.clone());
-            self.quitting = false; // keep composing and preserve the draft text
+            self.cancel_quit(); // keep composing and preserve the draft text
             return vec![Effect::Audit(Box::new(ev))];
         }
         if msg.repost
@@ -406,11 +406,14 @@ impl FeedApp {
         }
         self.quitting = false;
         effects.extend(self.start_check(true));
-        self.status = if msg.repost {
-            "reposted".into()
-        } else {
-            format!("posted {}", post_url(&msg.uri))
-        };
+        self.set_status(
+            if msg.repost {
+                "reposted".into()
+            } else {
+                format!("posted {}", post_url(&msg.uri))
+            },
+            now,
+        );
         effects
     }
 
@@ -421,12 +424,12 @@ impl FeedApp {
         };
         self.busy = true;
         self.err = None;
-        self.status.clear();
+        self.clear_status();
         vec![Effect::Like(Box::new(it))]
     }
 
     /// Records the outcome of a like or unlike and updates every cached copy of the post.
-    pub fn apply_liked(&mut self, msg: LikedMsg) -> Vec<Effect> {
+    pub fn apply_liked(&mut self, msg: LikedMsg, now: Now) -> Vec<Effect> {
         self.busy = false;
         let it = &msg.item;
         let mut ev = AuditEvent {
@@ -447,7 +450,7 @@ impl FeedApp {
         if let Some(err) = &msg.err {
             ev.error = err.clone();
             self.err = Some(err.clone());
-            self.quitting = false;
+            self.cancel_quit();
             return vec![Effect::Audit(Box::new(ev))];
         }
         let set_like = |x: &mut FeedItem| {
@@ -470,14 +473,24 @@ impl FeedApp {
                 set_like(x);
             }
         }
-        self.status = if msg.unlike {
-            "removed your like".into()
-        } else {
-            "liked".into()
-        };
+        if msg.unlike {
+            self.like_pulses.remove(&it.uri);
+        } else if self.motion && self.theme.color {
+            self.like_pulses.insert(it.uri.clone(), now.mono);
+        }
+        self.set_status(
+            if msg.unlike {
+                "removed your like"
+            } else {
+                "liked"
+            },
+            now,
+        );
         let mut effects = vec![Effect::Audit(Box::new(ev))];
         if self.quitting {
             effects.push(Effect::Quit);
+        } else {
+            effects.extend(self.schedule_anim());
         }
         effects
     }
@@ -492,21 +505,22 @@ impl FeedApp {
     }
 
     /// `d`: deletes your own selected post after a second press.
-    pub(super) fn delete_key(&mut self, confirm: &str) -> Vec<Effect> {
+    pub(super) fn delete_key(&mut self, confirm: &str, now: Now) -> Vec<Effect> {
         let Some(it) = self.own_item() else {
             if self.active() == TabId::Following && self.has_timeline {
-                self.status = "you can only delete your own posts".into();
+                self.set_status("you can only delete your own posts", now);
             }
             return Vec::new();
         };
         let want = format!("del:{}", it.uri);
         if confirm != want {
             self.confirm = want;
-            self.status = "Press d again to delete this post.".into();
+            self.set_sticky_status("Press d again to delete this post.");
             return Vec::new();
         }
         self.busy = true;
         self.err = None;
+        self.clear_status();
         vec![Effect::DeletePost(Box::new(it))]
     }
 
@@ -527,7 +541,7 @@ impl FeedApp {
         if let Some(err) = &msg.err {
             ev.error = err.clone();
             self.err = Some(err.clone());
-            self.quitting = false;
+            self.cancel_quit();
             return vec![Effect::Audit(Box::new(ev))];
         }
         let removed_before = self
@@ -540,6 +554,7 @@ impl FeedApp {
         self.new_posts.retain(|x| x.uri != it.uri);
         let prefix = format!("{}|", it.uri);
         self.fresh.retain(|k, _| !k.starts_with(&prefix));
+        self.like_pulses.remove(&it.uri);
         self.cur = self
             .cur
             .saturating_sub(removed_before)
@@ -550,7 +565,7 @@ impl FeedApp {
         self.list_top = self.list_top.min(self.cur);
         self.scroll = 0;
         self.ensure_visible();
-        self.status = "deleted post".into();
+        self.set_status("deleted post", now);
         let mut effects = vec![Effect::Audit(Box::new(ev))];
         if self.quitting {
             effects.push(Effect::Quit);

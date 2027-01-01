@@ -107,8 +107,15 @@ impl FeedApp {
                 ));
             }
         }
+        let like_pulse = self.like_pulse_color(&it.uri, now);
+        let mut heart_idx = None;
         if !it.like.is_empty() {
-            tags.push(("♥".into(), th.err_style()));
+            heart_idx = Some(tags.len());
+            let heart_style = like_pulse.map_or_else(
+                || th.err_style(),
+                |c| Style::new().fg(c).add_modifier(Modifier::BOLD),
+            );
+            tags.push(("♥".into(), heart_style));
         }
         let key = it.key();
         let fresh = self.is_fresh(&key, now);
@@ -159,6 +166,8 @@ impl FeedApp {
             for (j, (text, _)) in tags.iter().enumerate() {
                 let style = if Some(j) == written_idx {
                     selected_detail.add_modifier(Modifier::ITALIC)
+                } else if Some(j) == heart_idx {
+                    like_pulse.map_or(sel, |c| sel.fg(c).add_modifier(Modifier::BOLD))
                 } else {
                     sel
                 };
@@ -362,8 +371,13 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
                 bottom.push(Line::from(span(format!("  {label}"), Style::new())));
             }
         }
-    } else if !app.status.is_empty() && !app.composing {
-        bottom.push(Line::from(span(app.status.clone(), th.warn_style())));
+    } else if app.status_visible(now) && !app.composing {
+        let style = if app.status_dimmed(now) {
+            th.dim_style()
+        } else {
+            th.warn_style()
+        };
+        bottom.push(Line::from(span(app.status.clone(), style)));
     }
     for h in app.hint_lines() {
         bottom.push(Line::from(span(h, th.dim_style())));
@@ -2438,5 +2452,142 @@ mod compose_and_posts_tests {
         let header = &draw_tb(&a).1[0];
         assert!(!header.contains("⚠ refresh failed"), "{header}");
         assert_eq!(header, "rsbsky posts");
+    }
+
+    #[test]
+    fn status_renders_warn_then_dim_then_clears_and_respects_motion_and_sticky() {
+        let t0 = now();
+        let draw_at = |a: &FeedApp, t: Now| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+            render(a, &mut buf, t);
+            let lines = buffer_text(&buf);
+            (buf, lines)
+        };
+        let status_row =
+            |lines: &[String], needle: &str| lines.iter().position(|l| l.contains(needle));
+
+        // Motion on: warn at t0, dim at t0 + 3s, cleared at t0 + 4s.
+        let mut a = FeedApp::new_feed(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.follow_loading = false;
+        a.loading = false;
+        a.on_msg(Msg::Resize(100, 12), t0);
+        a.items = vec![item("1", "did:a", "a.test", "hi")];
+        a.set_status("liked", t0);
+        let (buf, lines) = draw_at(&a, t0);
+        let y = status_row(&lines, "liked").expect("status visible at t0");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.warn);
+
+        let t3 = t0.plus(crate::tui::feed::STATUS_DIM_AFTER);
+        let (buf, lines) = draw_at(&a, t3);
+        let y = status_row(&lines, "liked").expect("status still visible while dimmed at 3s");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.dim);
+
+        let t4 = t0.plus(crate::tui::feed::STATUS_DIM_AFTER + crate::tui::feed::STATUS_CLEAR_AFTER);
+        let (_, lines) = draw_at(&a, t4);
+        assert!(status_row(&lines, "liked").is_none());
+
+        // Motion off: warn before 3s, disappears at 3s without dimming.
+        a.motion = false;
+        a.set_status("liked", t0);
+        let (buf, lines) = draw_at(&a, t0.plus(Duration::from_secs(2)));
+        let y = status_row(&lines, "liked").expect("status visible at 2s");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.warn);
+        let (_, lines) = draw_at(&a, t3);
+        assert!(status_row(&lines, "liked").is_none());
+
+        // Sticky confirmation prompt stays warn at t0 + 60s.
+        a.motion = true;
+        a.set_sticky_status("Unfollow @a.test? Press u again to confirm.");
+        let (buf, lines) = draw_at(&a, t0.plus(Duration::from_secs(60)));
+        let y = status_row(&lines, "Unfollow @a.test?").expect("sticky prompt stays visible");
+        assert_eq!(buf[(0, y as u16)].style().fg, a.theme.warn);
+    }
+
+    #[test]
+    fn like_pulse_renders_in_selected_unselected_and_detail_views() {
+        let t0 = now();
+        let draw_at = |a: &FeedApp, t: Now| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+            render(a, &mut buf, t);
+            let lines = buffer_text(&buf);
+            (buf, lines)
+        };
+        let heart_pos = |lines: &[String], row_needle: &str| {
+            let y = lines.iter().position(|l| l.contains(row_needle)).unwrap();
+            let x = width(lines[y].split('♥').next().unwrap());
+            (x as u16, y as u16)
+        };
+
+        let mut a = FeedApp::new_feed(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            false,
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.follow_loading = false;
+        a.loading = false;
+        a.on_msg(Msg::Resize(110, 24), t0);
+        let mut p0 = item("p0", "did:a", "a.test", "selected");
+        p0.like = "at://did:me/app.bsky.feed.like/l0".into();
+        let mut p1 = item("p1", "did:b", "b.test", "unselected");
+        p1.like = "at://did:me/app.bsky.feed.like/l1".into();
+        a.items = vec![p0.clone(), p1.clone()];
+        a.like_pulses.insert(p0.uri.clone(), t0.mono);
+        a.like_pulses.insert(p1.uri.clone(), t0.mono);
+
+        // At t0: selected and unselected rows pulse bright + bold; selected keeps sel_bg.
+        let (buf, lines) = draw_at(&a, t0);
+        let (x0, y0) = heart_pos(&lines, "a.test");
+        let st0 = buf[(x0, y0)].style();
+        assert_eq!(st0.fg, Some(a.theme.like_pulse[0]));
+        assert_eq!(st0.bg, a.theme.sel_bg);
+        assert!(st0.add_modifier.contains(Modifier::BOLD));
+
+        let (x1, y1) = heart_pos(&lines, "b.test");
+        let st1 = buf[(x1, y1)].style();
+        assert_eq!(st1.fg, Some(a.theme.like_pulse[0]));
+        assert!(st1.add_modifier.contains(Modifier::BOLD));
+
+        // After LIKE_PULSE_FOR: both settle back to normal styles.
+        let t_end = t0.plus(crate::tui::feed::LIKE_PULSE_FOR);
+        let (buf, lines) = draw_at(&a, t_end);
+        let (x0, y0) = heart_pos(&lines, "a.test");
+        assert_eq!(buf[(x0, y0)].style().fg, a.theme.sel_style().fg);
+        let (x1, y1) = heart_pos(&lines, "b.test");
+        assert_eq!(buf[(x1, y1)].style().fg, a.theme.error);
+
+        // Detail panel heart pulses at t0 and settles at t_end.
+        a.in_post = true;
+        let (buf, lines) = draw_at(&a, t0);
+        let (xd, yd) = heart_pos(&lines, "(you liked this)");
+        let std = buf[(xd, yd)].style();
+        assert_eq!(std.fg, Some(a.theme.like_pulse[0]));
+        assert!(std.add_modifier.contains(Modifier::BOLD));
+        let (buf, lines) = draw_at(&a, t_end);
+        let (xd, yd) = heart_pos(&lines, "(you liked this)");
+        assert_eq!(buf[(xd, yd)].style().fg, a.theme.error);
+
+        // Off with BSKYBAN_MOTION=0 and NO_COLOR.
+        a.motion = false;
+        let (buf, lines) = draw_at(&a, t0);
+        let (xd, yd) = heart_pos(&lines, "(you liked this)");
+        assert_eq!(buf[(xd, yd)].style().fg, a.theme.error);
+
+        a.motion = true;
+        a.theme = Theme::named("dark", true, false);
+        let (buf, lines) = draw_at(&a, t0);
+        let (xd, yd) = heart_pos(&lines, "(you liked this)");
+        assert_eq!(buf[(xd, yd)].style().fg, Some(ratatui::style::Color::Reset));
     }
 }
