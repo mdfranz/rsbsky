@@ -63,6 +63,9 @@ pub async fn run_feed(app: App, opts: FeedOptions) -> std::io::Result<()> {
 }
 
 /// Walks through new followers one at a time until the user quits.
+///
+/// `since` limits the fetch to the newest `N` followers (`<= 0` means all), matching
+/// `review --since`, `App::followers`, and Go `bskyban::RunReview`.
 pub async fn run_review(app: App, since: i64, opts: ReviewOptions) -> std::io::Result<()> {
     let entries = app.state.entries.clone();
     let review = FeedApp::new_review(

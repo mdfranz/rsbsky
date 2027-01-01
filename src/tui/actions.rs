@@ -9,7 +9,7 @@
 
 use ratatui::style::Style;
 
-use super::feed::{Effect, FeedApp, ProfileSlot, TabId};
+use super::feed::{Effect, FeedApp, Mode, ProfileSlot, TabId};
 use crate::app::{create_for, delete_for, is_remote, viewer_uri};
 use crate::bsky::{Client, Profile};
 use crate::store::{self, AuditEvent, Entry, Snapshot};
@@ -459,12 +459,10 @@ impl FeedApp {
     }
 
     fn source(&self, tab: TabId) -> &'static str {
-        if tab == TabId::Following {
-            "tui:following"
-        } else if self.title == "review" {
-            "tui:review"
-        } else {
-            "tui:reposts"
+        match (tab, self.mode) {
+            (TabId::Following, _) => "tui:following",
+            (TabId::Candidates, Mode::Review) => "tui:review",
+            (TabId::Candidates, Mode::Feed) => "tui:reposts",
         }
     }
 

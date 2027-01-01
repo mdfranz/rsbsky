@@ -41,6 +41,8 @@ pub enum CandidateLoader {
         entries: BTreeMap<String, Entry>,
     },
     Review {
+        /// Limit to the newest `N` followers (`<= 0` means all), matching `review --since`
+        /// and `App::followers`.
         since: i64,
         backlog: bool,
         entries: BTreeMap<String, Entry>,
@@ -131,7 +133,19 @@ async fn tick_or_pending(i: &mut Option<Interval>) {
     }
 }
 
-type FirstPage = Result<(Vec<FeedItem>, String), String>;
+type FirstPage = (Vec<FeedItem>, String);
+
+/// Fetches the shared startup timeline page (`limit=100`) and caches only `Ok` results so
+/// transient startup errors are not pinned for the whole session.
+///
+/// Page 1 fetches 100 items (matching Go `bskyban` commit `4e32a71`) so Following and the
+/// Reposts candidate scan share one startup request; subsequent Following pages and refresh
+/// checks use [`PAGE_SIZE`] (50).
+async fn load_first_page(cell: &OnceCell<FirstPage>, c: &Client) -> Result<FirstPage, String> {
+    cell.get_or_try_init(|| async { c.get_timeline("", 100).await.map_err(|e| e.to_string()) })
+        .await
+        .cloned()
+}
 
 /// Runs the feed or review UI until the user quits.
 pub async fn run(
@@ -293,12 +307,7 @@ pub async fn run(
                                     backlog,
                                     entries,
                                 } => {
-                                    let first = fp
-                                        .get_or_init(|| async {
-                                            c.get_timeline("", 100).await.map_err(|e| e.to_string())
-                                        })
-                                        .await
-                                        .clone();
+                                    let first = load_first_page(&fp, &c).await;
                                     match first {
                                         Ok((items, next)) => feed_candidates_from_client(
                                             &c, entries, items, next, *pages, *backlog,
@@ -348,11 +357,7 @@ pub async fn run(
                     tasks.spawn(
                         async move {
                             let result = if use_shared {
-                                fp.get_or_init(|| async {
-                                    c.get_timeline("", 100).await.map_err(|e| e.to_string())
-                                })
-                                .await
-                                .clone()
+                                load_first_page(&fp, &c).await
                             } else {
                                 c.get_timeline(&cursor, PAGE_SIZE)
                                     .await
@@ -447,4 +452,54 @@ pub async fn run(
     // Outstanding requests must not keep the process alive or the terminal busy.
     tasks.abort_all();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn load_first_page_does_not_cache_errors_and_caches_ok() {
+        let server = MockServer::start().await;
+        // First request fails with HTTP 500; second request succeeds.
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "cursor": "p2",
+                "feed": [{
+                    "post": {
+                        "uri": "at://did:a/app.bsky.feed.post/1",
+                        "cid": "c1",
+                        "author": { "did": "did:a", "handle": "a.test" },
+                        "record": { "text": "hello", "createdAt": "2026-01-01T00:00:00Z" }
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Client::new(&server.uri());
+        let cell: OnceCell<FirstPage> = OnceCell::new();
+
+        assert!(load_first_page(&cell, &client).await.is_err());
+        let (items, next) = load_first_page(&cell, &client).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(next, "p2");
+        // Third call reuses the cached Ok result without another HTTP request.
+        let (items2, next2) = load_first_page(&cell, &client).await.unwrap();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(next2, "p2");
+    }
 }

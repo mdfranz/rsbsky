@@ -75,6 +75,13 @@ pub struct CheckOutcome {
     pub gap: bool,
 }
 
+/// Session mode for the feed / review UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Feed,
+    Review,
+}
+
 /// Active tab in the feed / review UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabId {
@@ -208,6 +215,7 @@ pub(super) struct Clipped {
 }
 
 pub struct FeedApp {
+    pub mode: Mode,
     pub title: &'static str,
     pub cand_label: &'static str,
     pub tabs: Vec<TabId>,
@@ -313,6 +321,7 @@ impl FeedApp {
         state: State,
     ) -> Self {
         FeedApp {
+            mode: Mode::Feed,
             title: "feed",
             cand_label: "Reposts",
             tabs: vec![TabId::Following, TabId::Candidates],
@@ -385,6 +394,7 @@ impl FeedApp {
             me_handle,
             state,
         );
+        app.mode = Mode::Review;
         app.title = "review";
         app.cand_label = "New followers";
         app.tabs = vec![TabId::Candidates];
