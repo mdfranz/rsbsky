@@ -30,10 +30,23 @@ def main():
     tools = {"go": os.path.abspath(a.go_bin), "rs": os.path.abspath(a.bin)}
 
     tmp = tempfile.mkdtemp(prefix="roundtrip-")
+    POST, LIKE = "app.bsky.feed.post", "app.bsky.feed.like"
     routes = [
         pr("newbie"), pr("friend", viewer=FOLLOWING_VIEW), pr("bad", viewer=BLOCKED_VIEW), pr("kay"), pr("zed"), pr("dee"),
         create(BLOCK, "at://did:me/app.bsky.graph.block/new1"), create(FOLLOW, "at://did:me/app.bsky.graph.follow/new1"),
-        delete(BLOCK), delete(FOLLOW),
+        create(POST, "at://did:me/app.bsky.feed.post/rt1"), create(LIKE, "at://did:me/app.bsky.feed.like/lk1"),
+        delete(BLOCK), delete(FOLLOW), delete(POST), delete(LIKE),
+        {"path": "/xrpc/app.bsky.feed.getPosts", "q": {"uris": "at://did:other/app.bsky.feed.post/p1"},
+         "body": {"posts": [{"uri": "at://did:other/app.bsky.feed.post/p1", "cid": "cp1", "viewer": {}}]}},
+        {"path": "/xrpc/app.bsky.feed.getAuthorFeed", "q": {"actor": "did:me", "filter": "posts_with_replies"}, "body": {"feed": [
+            {"post": {"uri": "at://did:me/app.bsky.feed.post/p1", "cid": "c1",
+                      "author": {"did": "did:me", "handle": "me.test"},
+                      "record": {"text": "own post", "createdAt": "2026-01-02T00:00:00Z"}}},
+            {"post": {"uri": "at://did:other/app.bsky.feed.post/rp", "cid": "crp",
+                      "author": {"did": "did:other", "handle": "other.test"},
+                      "record": {"text": "reposted", "createdAt": "2026-01-02T00:00:00Z"}},
+             "reason": {"$type": "app.bsky.feed.defs#reasonRepost", "by": {"did": "did:me", "handle": "me.test"}, "indexedAt": "2026-01-02T01:00:00Z"}},
+        ]}},
         {"path": "/xrpc/app.bsky.graph.getFollowers", "body": {"followers": [
             prof("did:newbie", "newbie.test"), prof("did:kay", "kay.test"), prof("did:zed", "zed.test"), prof("did:dee", "dee.test")]}},
         {"path": "/xrpc/app.bsky.actor.getProfiles", "body": {"profiles": [
@@ -119,6 +132,27 @@ def main():
         mode = lambda p: oct(os.stat(p).st_mode & 0o777)
         lock = state + ".lock"
         check("state.json, state.json.lock and audit.jsonl are 0600", mode(state) == "0o600" and os.path.exists(lock) and mode(lock) == "0o600" and mode(audit) == "0o600", (mode(state), os.path.exists(lock), mode(lock) if os.path.exists(lock) else None, mode(audit)))
+
+        # 7. Phase 6 commands: post, like/unlike, delete-post, posts --json and shared audit log
+        run("rs", "post", "--dry-run", "dry run text")
+        run("go", "post", "hello from go")
+        run("rs", "like", "at://did:other/app.bsky.feed.post/p1")
+        pds.routes.insert(0, {"path": "/xrpc/app.bsky.feed.getPosts", "q": {"uris": "at://did:other/app.bsky.feed.post/p1"},
+                              "body": {"posts": [{"uri": "at://did:other/app.bsky.feed.post/p1", "cid": "cp1",
+                                                  "viewer": {"like": "at://did:me/app.bsky.feed.like/lk1"}}]}})
+        run("go", "unlike", "at://did:other/app.bsky.feed.post/p1")
+        run("rs", "delete-post", "rt1")
+        rs_posts = [json.loads(l) for l in run("rs", "posts", "--json").stdout.splitlines()]
+        go_posts = [json.loads(l) for l in run("go", "posts", "--json").stdout.splitlines()]
+        check("posts --json agrees across tools and skips reposts", rs_posts == go_posts and len(rs_posts) == 1 and rs_posts[0]["rkey"] == "p1", (rs_posts, go_posts))
+        ev_all = events()
+        check("audit log contains Phase 6 actions", {e["action"] for e in ev_all} >= {"post", "like", "unlike", "delete-post"}, [e["action"] for e in ev_all])
+        rs_log2 = run("rs", "log", "--json").stdout
+        go_log2 = run("go", "log", "--json").stdout
+        check("Rust and Go read Phase 4+6 audit log identically (--json)",
+              [json.loads(l) for l in rs_log2.splitlines()] == [json.loads(l) for l in go_log2.splitlines()] and len(rs_log2.splitlines()) == len(ev_all),
+              (rs_log2[-400:], go_log2[-400:]))
+        check("...and render Phase 4+6 audit text identically", run("rs", "log").stdout == run("go", "log").stdout)
     finally:
         pds.close()
         shutil.rmtree(tmp, ignore_errors=True)
