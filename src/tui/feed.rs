@@ -42,6 +42,10 @@ pub const STATUS_CLEAR_AFTER: Duration = Duration::from_secs(1);
 pub const PREVIEW_LINES: usize = 3;
 /// Lines of a quoted post shown in the list.
 pub const QUOTE_LINES: usize = 2;
+/// Text lines sit under the author's name: age (5) + space.
+pub(super) const LIST_INDENT: &str = "      ";
+/// Maximum wrapped line width in columns for list-view post prose on wide terminals.
+pub(super) const MAX_BODY_WIDTH: i64 = 90;
 /// Spinner frames (shown while profiles, posts or the timeline load).
 pub const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 /// Recent posts fetched for the author panel.
@@ -777,8 +781,14 @@ impl FeedApp {
             && it.parent.uri == self.items[i - 1].uri
     }
 
+    /// Effective wrap width for list-view post body lines, capped at [`MAX_BODY_WIDTH`].
+    pub(super) fn list_body_width(w: i64, gw: usize) -> i64 {
+        (w - 2 - LIST_INDENT.len() as i64 - gw as i64).min(MAX_BODY_WIDTH)
+    }
+
     /// Wrapped text and quote of an item at body width `bw` (cached per item and width).
     pub(super) fn body_lines(&self, it: &FeedItem, bw: i64) -> Clipped {
+        let bw = bw.min(MAX_BODY_WIDTH);
         let key = (it.key(), bw);
         if let Some(c) = self.clips.borrow().get(&key) {
             return c.clone();
@@ -797,7 +807,7 @@ impl FeedApp {
     /// Rows item `i` occupies: header, text/quote lines (or "(no text)"), blank separator.
     pub fn item_height(&self, i: usize, w: i64) -> usize {
         let gw = if self.in_thread(i) { 4 } else { 0 };
-        let c = self.body_lines(&self.items[i], w - 2 - 6 - gw);
+        let c = self.body_lines(&self.items[i], Self::list_body_width(w, gw));
         1 + (c.text.len() + c.quote.len()).max(1) + 1
     }
 
