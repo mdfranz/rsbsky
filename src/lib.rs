@@ -4,6 +4,8 @@ pub mod app;
 pub mod bsky;
 pub mod cli;
 pub mod commands;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod store;
 pub mod telemetry;
 pub mod termtext;

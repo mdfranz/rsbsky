@@ -76,6 +76,9 @@ pub enum Cmd {
     Themes,
     /// Manage saved configuration and credentials (no login needed)
     Config(ConfigArgs),
+    /// Run a read-only MCP server on stdio
+    #[cfg(feature = "mcp")]
+    Mcp,
     /// Mark all current non-followed followers as old
     Baseline,
     /// Show a profile and its recent posts
@@ -391,6 +394,8 @@ impl Cli {
             Some(Cmd::Log(_)) => "log",
             Some(Cmd::Themes) => "themes",
             Some(Cmd::Config(_)) => "config",
+            #[cfg(feature = "mcp")]
+            Some(Cmd::Mcp) => "mcp",
             Some(Cmd::Baseline) => "baseline",
             Some(Cmd::Show { .. }) => "show",
             Some(Cmd::Block(_)) => "block",
@@ -414,8 +419,8 @@ impl Cli {
 /// ends the process with `std::process::exit`, which skips destructors.
 pub async fn real_main() -> i32 {
     let cli = Cli::parse();
-    let telemetry = Telemetry::init();
     let name = cli.command_name();
+    let telemetry = Telemetry::init_for_command(name);
     let span = tracing::info_span!(
         "command",
         logfire.msg = %format_args!("rsbsky {name}"),
@@ -586,6 +591,62 @@ fn effective_pds(cfg: &Config) -> String {
         p if !p.is_empty() => p,
         _ => config_pds(cfg).to_string(),
     }
+}
+
+#[cfg(feature = "mcp")]
+fn resolve_state_path(cfg: &Config) -> Result<PathBuf, String> {
+    match env("BSKYBAN_STATE") {
+        p if !p.is_empty() => Ok(PathBuf::from(p)),
+        _ => match cfg.state.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => Ok(PathBuf::from(p)),
+            None => store::default_state_path(),
+        },
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn resolve_audit_path(cfg: &Config) -> Result<PathBuf, String> {
+    match env("BSKYBAN_AUDIT") {
+        p if !p.is_empty() => Ok(PathBuf::from(p)),
+        _ => match cfg.audit.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => Ok(PathBuf::from(p)),
+            None => store::default_audit_path(),
+        },
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn build_mcp_config(cfg: &Config) -> crate::mcp::McpConfig {
+    let pds = effective_pds(cfg);
+    let state_path = resolve_state_path(cfg);
+    let audit_path = resolve_audit_path(cfg);
+    let fallback_cfg = cfg.clone();
+    let creds_pds = pds.clone();
+    let credentials = std::sync::Arc::new(move || {
+        let current_cfg = load_config().unwrap_or_else(|_| fallback_cfg.clone());
+        let handle = match env("BSKY_HANDLE") {
+            h if !h.is_empty() => h,
+            _ => current_cfg.handle.clone().unwrap_or_default(),
+        };
+        if handle.is_empty() {
+            return None;
+        }
+        let password = match env("BSKY_APP_PASSWORD") {
+            p if !p.is_empty() => p,
+            _ => credentials::get_password(&handle, &creds_pds)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        };
+        if password.is_empty() {
+            return None;
+        }
+        Some(bsky::Credentials {
+            identifier: handle,
+            password,
+        })
+    });
+    crate::mcp::McpConfig::with_defaults(pds, state_path, audit_path, credentials)
 }
 
 fn restore_config(path: &std::path::Path, prev_cfg: &Config, existed_before: bool) {
@@ -878,6 +939,14 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
         Cmd::Log(a) => {
             let cfg = load_config()?;
             return commands::run_log(a, cfg.audit.as_deref(), out);
+        }
+        #[cfg(feature = "mcp")]
+        Cmd::Mcp => {
+            let cfg = load_config()?;
+            let mcp_cfg = build_mcp_config(&cfg);
+            return crate::mcp::run_stdio(mcp_cfg)
+                .await
+                .map_err(CliError::Failure);
         }
         _ => {}
     }
@@ -1479,5 +1548,14 @@ mod tests {
         assert!(Cli::try_parse_from(["rsbsky", "feed", "--fancy"]).is_err());
         assert!(Cli::try_parse_from(["rsbsky", "posts", "--fancy"]).is_err());
         assert!(Cli::try_parse_from(["rsbsky", "config", "set", "--fancy", "true"]).is_err());
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_cli_subcommand_parses() {
+        let c = Cli::try_parse_from(["rsbsky", "mcp"]).unwrap();
+        assert!(matches!(c.command, Some(Cmd::Mcp)));
+        assert_eq!(c.command_name(), "mcp");
+        assert!(Cli::try_parse_from(["rsbsky", "mcp", "--allow-writes"]).is_err());
     }
 }

@@ -11,6 +11,7 @@ graph TD
     subgraph "Front ends"
         TUI[src/tui: feed, review & posts views\nstate machine + composer + renderer + runtime]
         CMD[src/commands.rs: timeline, list, show, block, follow,\nkeep, baseline, log, posts --list/--json,\npost, delete-post, like, unlike]
+        MCP[src/mcp: read-only stdio MCP server]
         FEED[src/cli.rs: feed --list]
     end
 
@@ -29,6 +30,7 @@ graph TD
 
     TUI --> App
     CMD --> App
+    MCP --> App
     FEED --> App
     App --> |bsky::Client: reqwest| PDS
     App --> State
@@ -39,13 +41,14 @@ graph TD
 Modules depend only downward:
 
 ```
-main -> cli -> tui, commands -> app -> store, bsky -> termtext
+main -> cli -> tui, commands, mcp -> app -> store, bsky -> termtext
 ```
 
 | Module | Responsibility |
 |--------|----------------|
 | `cli` | clap definitions, environment resolution, dispatch order, exit codes, `feed --list` and `format_post` |
 | `commands` | The headless subcommands: `timeline`, `log`, `list`, `baseline`, `show`, `posts --list/--json`, `post / delete-post / like / unlike`, and `block / unblock / follow / unfollow / keep` with `--dry-run` and stdin `-` |
+| `mcp` | Feature-gated (`mcp`, default on) read-only `rmcp` stdio server exposing 6 bounded read tools (`list_followers`, `list_repost_candidates`, `get_timeline`, `get_profile`, `list_own_posts`, `read_audit_log`) |
 | `app` | `App` (client + state + audit): `is_new`, `feed_candidates`, `followers`, and `create_for` / `delete_for` / `viewer_uri` mapping a decision to a block or follow record; bounded reads for a long-lived server (`followers_page`, `repost_candidates_page`, `state_snapshot`, `audit_page`) and `--since` parsing |
 | `bsky` | `Client` (XRPC), and the data model: `Profile`, `Post`, `FeedItem`, `Repost` in `profile.rs`, `post.rs`, `feed.rs`; record writes in `records.rs`; `Session` (lazy login and shared token refresh) in `session.rs` |
 | `store` | `State` (`state.json`, file-locked atomic writes via `<state_path>.lock`, reload-before-mutate, `put_missing`, rollback), `Audit` (`audit.jsonl` writer and reader), `Config` (`config.json`), `credentials` (Windows Credential Manager via `advapi32.dll`), and the default file locations |
@@ -191,6 +194,15 @@ The code is instrumented with `tracing` spans: a `command` span around each run 
 4. **Decide:** a key produces an `Act` effect; the remote record changes first, then the decision is saved, then the audit event is appended; the result is shown in the footer and the author's tag updates.
 5. **Refresh:** ticks run read-only checks; nothing moves under the reader until they are at the top or press `R`.
 6. **Quit:** outstanding requests are aborted, any running action finishes first, the terminal is restored.
+
+### 6. Read-only MCP server (`src/mcp`, `src/telemetry.rs`)
+
+When built with the default `mcp` feature, `rsbsky mcp` routes to `mcp::run_stdio` before regular CLI login or terminal checks:
+
+- **Session & storage:** `bsky::Session` authenticates lazily on the first PDS tool call, coalescing concurrent logins and token refreshes into one in-flight task. Decisions reload a fresh `state.json` snapshot per call off the async worker threads via `app::state_snapshot`.
+- **Bounded read tools:** `src/mcp/server.rs` registers only the 6 read-only tools (`list_followers`, `list_repost_candidates`, `get_timeline`, `get_profile`, `list_own_posts`, `read_audit_log`) with `readOnlyHint: true`, typed `structuredContent` + `outputSchema`, a 30s deadline, a concurrency semaphore (8), and a 64 KiB serialized response budget. Paged tools emit versioned opaque cursors (`rsbsky-mcp:v1:<tag>:<skip>:<source_n>:<pds_cursor>`) so mid-page truncation resumes at the first withheld eligible item, and single oversized items are counted in `omitted_oversized` with a safe warning.
+- **Privacy & errors:** `ToolError` and the `call_tool` boundary map failures to fixed safe messages (never forwarding raw PDS error messages, unknown error codes, paths, or serde diagnostics). `McpAuditEvent` omits free-form `detail` and `error` fields. Display text is passed through `termtext::sanitize`.
+- **Telemetry allowlist:** for `"mcp"`, `Telemetry::init_for_command("mcp")` configures Logfire in `.local()` mode (no global `log` bridge, no panic hook) and wraps `tracing_layer()` with `McpAllowlistFilter`, permitting only the `command`, `mcp.session`, `mcp.tool`, and `xrpc` spans from `rsbsky` even under verbose `RUST_LOG`.
 
 ## Design Principles
 
