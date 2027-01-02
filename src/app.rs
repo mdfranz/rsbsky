@@ -1,9 +1,138 @@
 //! Logic shared by the TUI and the subcommands: which repost authors still need a decision.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use chrono::{DateTime, Duration, Utc};
 
 use crate::bsky::{Client, Error, FeedItem, Post, Profile};
+use crate::store::audit::{AuditFilter, AuditPage, AuditReadError};
+use crate::store::state::StateError;
 use crate::store::{self, Audit, Entry, State};
+
+/// One page of a bounded read, and where the next one starts ("" when there is no more).
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: T,
+    pub next: String,
+}
+
+/// Rejects a `next` cursor equal to the one just requested, which would page forever.
+pub fn next_cursor(requested: &str, next: String) -> Result<String, Error> {
+    if !next.is_empty() && next == requested {
+        return Err(Error::RepeatedCursor);
+    }
+    Ok(next)
+}
+
+/// Replaces each summary in `list` with its detailed profile where the server returns one,
+/// keeping the order.
+pub async fn enrich(client: &Client, list: Vec<Profile>) -> Result<Vec<Profile>, Error> {
+    let dids: Vec<String> = list.iter().map(|p| p.did.clone()).collect();
+    let mut detailed: HashMap<String, Profile> = client
+        .get_profiles(&dids)
+        .await?
+        .into_iter()
+        .map(|p| (p.did.clone(), p))
+        .collect();
+    Ok(list
+        .into_iter()
+        .map(|p| detailed.remove(&p.did).unwrap_or(p))
+        .collect())
+}
+
+/// One page of followers, filtered like [`App::followers`] and then enriched. `limit` is
+/// the number examined, so a page can be empty and still have a next cursor.
+pub async fn followers_page(
+    client: &Client,
+    entries: &BTreeMap<String, Entry>,
+    cursor: &str,
+    limit: usize,
+    all: bool,
+    backlog: bool,
+) -> Result<Page<Vec<Profile>>, Error> {
+    let (mut list, next) = client.get_followers_page(cursor, limit).await?;
+    let next = next_cursor(cursor, next)?;
+    if !all {
+        list.retain(|p| is_new_entry(&client.did, entries, p, backlog));
+    }
+    Ok(Page {
+        items: enrich(client, list).await?,
+        next,
+    })
+}
+
+/// Repost candidates from up to `pages` timeline pages starting at `cursor`, in first-seen
+/// order.
+pub async fn repost_candidates_page(
+    client: &Client,
+    entries: &BTreeMap<String, Entry>,
+    cursor: &str,
+    pages: usize,
+    backlog: bool,
+) -> Result<Page<(Vec<Profile>, HashMap<String, RepostCtx>)>, Error> {
+    let mut list = Vec::new();
+    let mut rc = HashMap::new();
+    let mut seen = HashSet::from([cursor.to_string()]);
+    let mut cursor = cursor.to_string();
+    for _ in 0..pages.max(1) {
+        let (items, next) = client.get_timeline(&cursor, 100).await?;
+        merge_repost_candidates_with(&client.did, entries, &mut list, &mut rc, &items, backlog);
+        if !next.is_empty() && !seen.insert(next.clone()) {
+            return Err(Error::RepeatedCursor);
+        }
+        cursor = next;
+        if cursor.is_empty() || items.is_empty() {
+            break;
+        }
+    }
+    Ok(Page {
+        items: (list, rc),
+        next: cursor,
+    })
+}
+
+/// A fresh read of `state.json`, off the async worker threads. No lock is held afterwards.
+pub async fn state_snapshot(path: PathBuf) -> Result<State, StateError> {
+    tokio::task::spawn_blocking(move || State::load(path))
+        .await
+        .unwrap_or_else(|e| Err(StateError::Io(std::io::Error::other(e))))
+}
+
+/// [`store::audit::read_audit_page`], off the async worker threads.
+pub async fn audit_page(
+    path: PathBuf,
+    cursor: Option<String>,
+    limit: usize,
+    filter: AuditFilter,
+) -> Result<AuditPage, AuditReadError> {
+    tokio::task::spawn_blocking(move || {
+        store::audit::read_audit_page(&path, cursor.as_deref(), limit, &filter)
+    })
+    .await
+    .unwrap_or(Err(AuditReadError::Unreadable))
+}
+
+/// Parses a `--since` cutoff as either an RFC 3339 timestamp, a relative day suffix (`7d`,
+/// `1.5d`), or a `humantime` duration (`24h`, `30m`).
+pub fn parse_since_cutoff(s: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    let bad = || format!("bad --since {s:?} (try 24h, 7d, or an RFC 3339 timestamp)");
+    let age = if let Some(days) = s.strip_suffix('d') {
+        let n: f64 = days.parse().map_err(|_| bad())?;
+        if !n.is_finite() || n < 0.0 {
+            return Err(bad());
+        }
+        Duration::try_milliseconds((n * 24.0 * 3_600_000.0) as i64)
+    } else {
+        humantime::parse_duration(s)
+            .ok()
+            .and_then(|d| Duration::from_std(d).ok())
+    };
+    age.and_then(|d| now.checked_sub_signed(d)).ok_or_else(bad)
+}
 
 /// A logged-in client with the local decisions it works against.
 pub struct App {

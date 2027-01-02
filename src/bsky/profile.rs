@@ -94,6 +94,30 @@ impl Profile {
 impl Client {
     /// Followers of the logged-in account, newest first. `limit <= 0` means all of them.
     pub async fn get_followers(&self, limit: i64) -> Result<Vec<Profile>, Error> {
+        let mut all: Vec<Profile> = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let (followers, next) = self.get_followers_page(&cursor, 100).await?;
+            let empty = followers.is_empty();
+            all.extend(followers);
+            if next.is_empty() || empty || (limit > 0 && all.len() as i64 >= limit) {
+                break;
+            }
+            cursor = next;
+        }
+        if limit > 0 {
+            all.truncate(limit as usize);
+        }
+        Ok(all)
+    }
+
+    /// One page of up to `limit` followers of the logged-in account, plus the next cursor
+    /// ("" at the end).
+    pub async fn get_followers_page(
+        &self,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<(Vec<Profile>, String), Error> {
         #[derive(Deserialize, Default)]
         #[serde(default)]
         struct Out {
@@ -102,25 +126,12 @@ impl Client {
             #[serde(deserialize_with = "nz")]
             cursor: String,
         }
-        let mut all: Vec<Profile> = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            let mut q = vec![("actor", self.did.clone()), ("limit", "100".to_string())];
-            if !cursor.is_empty() {
-                q.push(("cursor", cursor.clone()));
-            }
-            let out: Out = self.get("app.bsky.graph.getFollowers", &q).await?;
-            let empty = out.followers.is_empty();
-            all.extend(out.followers);
-            if out.cursor.is_empty() || empty || (limit > 0 && all.len() as i64 >= limit) {
-                break;
-            }
-            cursor = out.cursor;
+        let mut q = vec![("actor", self.did.clone()), ("limit", limit.to_string())];
+        if !cursor.is_empty() {
+            q.push(("cursor", cursor.to_string()));
         }
-        if limit > 0 {
-            all.truncate(limit as usize);
-        }
-        Ok(all)
+        let out: Out = self.get("app.bsky.graph.getFollowers", &q).await?;
+        Ok((out.followers, out.cursor))
     }
 
     /// One page of the accounts `actor` follows, plus the next cursor ("" at the end).

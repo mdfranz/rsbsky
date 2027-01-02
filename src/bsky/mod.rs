@@ -5,8 +5,9 @@ pub mod feed;
 pub mod post;
 pub mod profile;
 pub mod records;
+pub mod session;
 
-pub use client::{Client, Error};
+pub use client::{Client, Error, ErrorCode};
 pub use feed::{FeedItem, PostRef, PostStats, ReplyRef, Repost};
 pub use post::{LinkCard, Post};
 pub use profile::{Profile, Viewer};
@@ -14,6 +15,7 @@ pub use records::{
     LIKE_COLLECTION, MAX_POST_GRAPHEMES, POST_COLLECTION, PostOptions, REPOST_COLLECTION,
     link_facets, post_grapheme_count, validate_post_text,
 };
+pub use session::{Credentials, Session, SessionError};
 
 use serde::{Deserialize, Deserializer};
 
