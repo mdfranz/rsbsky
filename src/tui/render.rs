@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::detail::PLine;
-use super::feed::{FeedApp, Now, TabId};
+use super::feed::{FeedApp, LIST_INDENT as INDENT, Now, TabId};
 use crate::bsky::{self, FeedItem};
 use crate::termtext::{collapse_ws, human_age, sanitize, truncate_width, width};
 use unicode_segmentation::UnicodeSegmentation;
@@ -25,9 +25,6 @@ pub struct LinkRegion {
     pub len: u16,
     pub url: String,
 }
-
-/// Text lines sit under the author's name: lead (2) + age (5) + space.
-const INDENT: &str = "      ";
 
 /// How long ago `s` (RFC 3339) was, or `?`.
 pub fn age_of(s: &str, now: Now) -> String {
@@ -142,7 +139,7 @@ impl FeedApp {
             None => (who.clone(), String::new()),
         };
 
-        let bw = w - 2 - INDENT.len() as i64 - gw as i64;
+        let bw = FeedApp::list_body_width(w, gw);
         let mut body = self.body_lines(it, bw);
         if body.text.is_empty() && body.quote.is_empty() {
             body.text = vec!["(no text)".into()];
@@ -1578,6 +1575,181 @@ mod tests {
             .expect("selection visible");
         assert!(rows[selected].contains("User 12"));
         assert!(links.iter().all(|l| l.y < 20 - a.hint_lines().len() as u16));
+    }
+
+    #[test]
+    fn list_body_wrap_width_is_capped_on_wide_terminals_and_links_stay_aligned() {
+        let long_text = "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 \
+                         word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 \
+                         word21 word22 word23 word24 word25 word26 word27 word28 word29 word30";
+        let mut reply = post("p2", "bob.test", "Bob", long_text, Cd::minutes(2));
+        reply.post.reply = true;
+        reply.post.parent_handle = "alice.test".into();
+        reply.parent.uri = "at://did:alice.test/app.bsky.feed.post/p1".into();
+        let make_items = || {
+            let mut first = post("p1", "alice.test", "Alice", long_text, Cd::minutes(1));
+            first.post.quote = format!("@carol.test: {long_text}");
+            vec![
+                first,
+                reply.clone(),
+                post("p3", "dave.test", "Dave", "short follow-up", Cd::minutes(3)),
+            ]
+        };
+
+        let body_lines_of =
+            |rows: &[String], header_y: usize, next_header_y: usize| -> Vec<String> {
+                let indent = format!("  {INDENT}");
+                rows[header_y + 1..next_header_y]
+                    .iter()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| r.strip_prefix(&indent).unwrap_or(r).to_string())
+                    .collect()
+            };
+
+        let check_width = |term_w: u16, max_body: usize| -> Vec<String> {
+            let a = app_with(make_items(), term_w, 30);
+            let (rows, links) = draw(&a);
+            assert_eq!(links.len(), 3, "term_w={term_w}");
+            let h0 = a.item_height(0, a.list_width());
+            let h1 = a.item_height(1, a.list_width());
+            let y0 = 2usize;
+            let y1 = y0 + h0;
+            let y2 = y1 + h1;
+            assert_eq!(
+                links[0],
+                LinkRegion {
+                    x: 2,
+                    y: y0 as u16,
+                    len: 2,
+                    url: "https://bsky.app/profile/alice.test/post/p1".into(),
+                }
+            );
+            assert_eq!(
+                links[1],
+                LinkRegion {
+                    x: 6,
+                    y: y1 as u16,
+                    len: 2,
+                    url: "https://bsky.app/profile/bob.test/post/p2".into(),
+                }
+            );
+            assert_eq!(
+                links[2],
+                LinkRegion {
+                    x: 2,
+                    y: y2 as u16,
+                    len: 2,
+                    url: "https://bsky.app/profile/dave.test/post/p3".into(),
+                }
+            );
+            assert!(
+                rows[y0].contains("Alice (@alice.test)"),
+                "w={term_w}: {}",
+                rows[y0]
+            );
+            assert!(
+                rows[y1].contains("Bob (@bob.test)"),
+                "w={term_w}: {}",
+                rows[y1]
+            );
+            assert!(
+                rows[y2].contains("Dave (@dave.test)"),
+                "w={term_w}: {}",
+                rows[y2]
+            );
+            let first_body = body_lines_of(&rows, y0, y1);
+            assert!(
+                first_body.len() >= 2,
+                "expected wrapped lines at w={term_w}: {first_body:?}"
+            );
+            for line in &first_body {
+                assert!(
+                    width(line) <= max_body,
+                    "line wider than {max_body} at w={term_w}: ({}) {line:?}",
+                    width(line)
+                );
+            }
+            let reply_body: Vec<String> = rows[y1 + 1..y2]
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| {
+                    r.strip_prefix(&format!("      {INDENT}"))
+                        .unwrap_or(r)
+                        .to_string()
+                })
+                .collect();
+            for line in &reply_body {
+                assert!(
+                    width(line) <= max_body,
+                    "reply line wider than {max_body} at w={term_w}: ({}) {line:?}",
+                    width(line)
+                );
+            }
+            first_body
+        };
+
+        // 80 columns: body width is 80 - 2 - 2 - 6 = 70 (unaffected by the 90-column cap).
+        let b80 = check_width(80, 70);
+        // 120 columns: capped at 90 instead of 110.
+        let b120 = check_width(120, 90);
+        // 160 and 180 columns: stay capped at 90 with identical wrapping.
+        let b160 = check_width(160, 90);
+        let b180 = check_width(180, 90);
+        assert_eq!(b120, b160, "wrapping stabilizes once capped at 90 columns");
+        assert_eq!(b160, b180, "wrapping stabilizes once capped at 90 columns");
+        assert_ne!(b80, b120, "80 columns still wraps narrower than 120");
+    }
+
+    #[test]
+    fn list_wrap_cache_invalidates_on_resize_across_cap() {
+        let long_text = "alpha beta gamma delta epsilon zeta eta theta iota kappa \
+                         lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+        let mut a = app_with(
+            vec![post("p1", "alice.test", "Alice", long_text, Cd::minutes(1))],
+            80,
+            24,
+        );
+        let max_line_w = |app: &FeedApp| -> usize {
+            let (rows, _) = draw(app);
+            let indent = format!("  {INDENT}");
+            rows[3..]
+                .iter()
+                .take_while(|r| !r.is_empty())
+                .map(|r| width(r.strip_prefix(&indent).unwrap_or(r)))
+                .max()
+                .unwrap_or(0)
+        };
+
+        let w80 = max_line_w(&a);
+        assert!(w80 <= 70, "w80={w80}");
+        assert!(
+            a.clips.borrow().keys().all(|(_, bw)| *bw == 70),
+            "cached at width 70"
+        );
+
+        a.on_msg(Msg::Resize(160, 24), now());
+        assert!(
+            !a.clips.borrow().keys().any(|(_, bw)| *bw == 70),
+            "resize drops old width 70 entry"
+        );
+        assert!(
+            a.clips.borrow().keys().all(|(_, bw)| *bw == 90),
+            "ensure_visible repopulates wrap cache at capped width 90"
+        );
+        let w160 = max_line_w(&a);
+        assert!(w160 > w80 && w160 <= 90, "w80={w80} w160={w160}");
+
+        a.on_msg(Msg::Resize(70, 24), now());
+        assert!(
+            !a.clips.borrow().keys().any(|(_, bw)| *bw == 90),
+            "resize drops old capped width 90 entry"
+        );
+        assert!(
+            a.clips.borrow().keys().all(|(_, bw)| *bw == 60),
+            "ensure_visible repopulates wrap cache at width 60"
+        );
+        let w70 = max_line_w(&a);
+        assert!(w70 <= 60, "w70={w70}");
     }
 }
 
