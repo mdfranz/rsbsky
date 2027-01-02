@@ -205,7 +205,7 @@ case("list_pages_0_is_one", LIST + ["--pages", "0"], routes=TIMELINE, files={"st
 case("list_no_state_file", LIST, routes=TIMELINE)
 case("list_bare_flags_default_command", ["--list"], routes=TIMELINE, files={"state.json": STATE})
 case("list_json_without_list_is_tui", ["--json"], routes=TIMELINE, cmp="stderr_first_line")
-case("list_ignores_refresh_flag", LIST + ["--refresh", "0", "--fancy"], routes=TIMELINE, files={"state.json": STATE})
+case("list_ignores_refresh_flag", LIST + ["--refresh", "0", "--boring"], go_args=LIST + ["--refresh", "0", "--fancy"], routes=TIMELINE, files={"state.json": STATE})
 case("list_theme_flag_valid", LIST + ["--theme", "dracula"], routes=TIMELINE)
 
 # ---------------------------------------------------------------- Phase 1: terminal width

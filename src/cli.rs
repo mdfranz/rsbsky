@@ -36,7 +36,7 @@ Environment:
   BSKYBAN_STATE                    optional state file (default <state dir>/state.json)
   BSKYBAN_AUDIT                    optional audit log (default <state dir>/audit.jsonl)
   XDG_STATE_HOME                   moves the default state directory (must be absolute)
-  BSKYBAN_FANCY                    1 = same as --fancy (highlight newly inserted posts)
+  BSKYBAN_BORING                   1 = same as --boring (disable fancy highlights and animations)
   BSKYBAN_MOTION                   0 = disable animations
   BSKYBAN_THEME                    auto (default), dark, light, ansi, dracula, catppuccin
   BROWSER                          opener for links (default open / rundll32 / xdg-open)
@@ -115,9 +115,9 @@ pub struct FeedArgs {
     /// Background check interval (0 = off, otherwise at least 10s)
     #[arg(long, default_value = "30s", value_parser = parse_refresh)]
     pub refresh: Duration,
-    /// Highlight newly inserted posts
+    /// Disable fancy highlights and animations
     #[arg(long)]
-    pub fancy: bool,
+    pub boring: bool,
     /// Colour theme (default BSKYBAN_THEME or auto)
     #[arg(long)]
     pub theme: Option<String>,
@@ -139,14 +139,18 @@ pub struct ReviewArgs {
     pub backlog: bool,
     #[arg(long)]
     pub theme: Option<String>,
+    /// Disable fancy highlights and animations
+    #[arg(long)]
+    pub boring: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct PostsArgs {
     #[arg(long, default_value = "30s", value_parser = parse_refresh)]
     pub refresh: Duration,
+    /// Disable fancy highlights and animations
     #[arg(long)]
-    pub fancy: bool,
+    pub boring: bool,
     #[arg(long)]
     pub theme: Option<String>,
     /// Print instead of starting the TUI
@@ -271,9 +275,9 @@ pub struct ConfigSetArgs {
     /// Default colour theme
     #[arg(long)]
     pub theme: Option<String>,
-    /// Default --fancy setting (true/false)
+    /// Default --boring setting (true/false)
     #[arg(long)]
-    pub fancy: Option<bool>,
+    pub boring: Option<bool>,
     /// Default animation setting (true/false)
     #[arg(long)]
     pub motion: Option<bool>,
@@ -292,7 +296,7 @@ pub struct ConfigSetArgs {
     /// Read the app password from stdin (useful for scripting)
     #[arg(long, conflicts_with = "password")]
     pub password_stdin: bool,
-    /// Remove a saved key (handle, pds, theme, fancy, motion, state, audit, browser, password)
+    /// Remove a saved key (handle, pds, theme, boring, motion, state, audit, browser, password)
     #[arg(long)]
     pub unset: Vec<String>,
 }
@@ -302,7 +306,7 @@ impl ConfigSetArgs {
         self.handle.is_some()
             || self.pds.is_some()
             || self.theme.is_some()
-            || self.fancy.is_some()
+            || self.boring.is_some()
             || self.motion.is_some()
             || self.state.is_some()
             || self.audit.is_some()
@@ -624,7 +628,7 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                 format!("password: {pw_status}"),
                 format!("pds:      {}", show(cfg.pds.as_deref())),
                 format!("theme:    {}", show(cfg.theme.as_deref())),
-                format!("fancy:    {}", show_bool(cfg.fancy)),
+                format!("boring:   {}", show_bool(cfg.boring)),
                 format!("motion:   {}", show_bool(cfg.motion)),
                 format!("state:    {}", show(cfg.state.as_deref())),
                 format!("audit:    {}", show(cfg.audit.as_deref())),
@@ -714,7 +718,7 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                     "handle" => cfg.handle = None,
                     "pds" => cfg.pds = None,
                     "theme" => cfg.theme = None,
-                    "fancy" => cfg.fancy = None,
+                    "boring" => cfg.boring = None,
                     "motion" => cfg.motion = None,
                     "state" => cfg.state = None,
                     "audit" => cfg.audit = None,
@@ -722,7 +726,7 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                     "password" => unset_password = true,
                     other => {
                         return Err(CliError::Usage(format!(
-                            "unknown config key {other:?} (expected handle, pds, theme, fancy, motion, state, audit, browser, or password)"
+                            "unknown config key {other:?} (expected handle, pds, theme, boring, motion, state, audit, browser, or password)"
                         )));
                     }
                 }
@@ -745,8 +749,8 @@ fn run_config(args: &ConfigArgs, out: &mut dyn Write) -> Result<(), CliError> {
                     theme::by_name(t.trim()).map_err(|e| CliError::Usage(e.to_string()))?;
                 cfg.theme = Some(canonical.to_string());
             }
-            if let Some(v) = set.fancy {
-                cfg.fancy = Some(v);
+            if let Some(v) = set.boring {
+                cfg.boring = Some(v);
             }
             if let Some(v) = set.motion {
                 cfg.motion = Some(v);
@@ -940,10 +944,10 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             None => store::default_audit_path().map_err(CliError::Failure)?,
         },
     };
-    let fancy_default = if !env("BSKYBAN_FANCY").is_empty() {
-        env_on("BSKYBAN_FANCY")
+    let boring_default = if !env("BSKYBAN_BORING").is_empty() {
+        env_on("BSKYBAN_BORING")
     } else {
-        cfg.fancy.unwrap_or(false)
+        cfg.boring.unwrap_or(false)
     };
     let motion_enabled = if !env("BSKYBAN_MOTION").is_empty() {
         !env_off("BSKYBAN_MOTION")
@@ -976,11 +980,12 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             }
             let name = theme::resolve(a.theme.as_deref(), theme_default)
                 .map_err(|e| CliError::Usage(e.to_string()))?;
+            let boring = a.boring || boring_default;
             let opts = tui::FeedOptions {
                 theme: name,
                 refresh: a.refresh,
-                fancy: a.fancy || fancy_default,
-                motion: motion_enabled,
+                fancy: !boring,
+                motion: motion_enabled && !boring,
                 pages: a.pages as usize,
                 backlog: a.backlog,
                 browser: cfg.browser.clone(),
@@ -1015,11 +1020,12 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             }
             let name = theme::resolve(a.theme.as_deref(), theme_default)
                 .map_err(|e| CliError::Usage(e.to_string()))?;
+            let boring = a.boring || boring_default;
             let opts = tui::PostsOptions {
                 theme: name,
                 refresh: a.refresh,
-                fancy: a.fancy || fancy_default,
-                motion: motion_enabled,
+                fancy: !boring,
+                motion: motion_enabled && !boring,
                 browser: cfg.browser.clone(),
             };
             tui::run_posts(app, opts)
@@ -1034,10 +1040,11 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             }
             let name = theme::resolve(a.theme.as_deref(), theme_default)
                 .map_err(|e| CliError::Usage(e.to_string()))?;
+            let boring = a.boring || boring_default;
             let opts = tui::ReviewOptions {
                 theme: name,
                 backlog: a.backlog,
-                motion: motion_enabled,
+                motion: motion_enabled && !boring,
                 browser: cfg.browser.clone(),
             };
             tui::run_review(app, a.since, opts)
@@ -1356,7 +1363,7 @@ mod tests {
             "https://pds.example",
             "--theme",
             "dracula",
-            "--fancy",
+            "--boring",
             "true",
             "--motion",
             "false",
@@ -1374,7 +1381,7 @@ mod tests {
         assert_eq!(set.handle.as_deref(), Some("me.test"));
         assert_eq!(set.pds.as_deref(), Some("https://pds.example"));
         assert_eq!(set.theme.as_deref(), Some("dracula"));
-        assert_eq!(set.fancy, Some(true));
+        assert_eq!(set.boring, Some(true));
         assert_eq!(set.motion, Some(false));
         assert!(set.password_stdin && !set.password);
         assert_eq!(set.unset, ["browser"]);
@@ -1441,5 +1448,36 @@ mod tests {
 
         assert!(Cli::try_parse_from(["rsbsky", "timeline", "--pages", "2"]).is_err());
         assert!(Cli::try_parse_from(["rsbsky", "timeline", "--count", "-1"]).is_err());
+    }
+
+    #[test]
+    fn boring_flag_replaces_fancy() {
+        assert!(matches!(
+            Cli::try_parse_from(["rsbsky", "feed", "--boring"])
+                .unwrap()
+                .command,
+            Some(Cmd::Feed(a)) if a.boring
+        ));
+        assert!(
+            Cli::try_parse_from(["rsbsky", "--boring"])
+                .unwrap()
+                .feed
+                .boring
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["rsbsky", "posts", "--boring"])
+                .unwrap()
+                .command,
+            Some(Cmd::Posts(a)) if a.boring
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["rsbsky", "review", "--boring"])
+                .unwrap()
+                .command,
+            Some(Cmd::Review(a)) if a.boring
+        ));
+        assert!(Cli::try_parse_from(["rsbsky", "feed", "--fancy"]).is_err());
+        assert!(Cli::try_parse_from(["rsbsky", "posts", "--fancy"]).is_err());
+        assert!(Cli::try_parse_from(["rsbsky", "config", "set", "--fancy", "true"]).is_err());
     }
 }

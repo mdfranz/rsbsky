@@ -4,7 +4,8 @@
 
 ## Contract
 Preserved: environment variables (`BSKY_HANDLE`, `BSKY_APP_PASSWORD`, `BSKY_PDS`, `BSKYBAN_STATE`,
-`BSKYBAN_AUDIT`, `XDG_STATE_HOME` if absolute, `BSKYBAN_FANCY`, `BSKYBAN_THEME`, `BROWSER`, `NO_COLOR`),
+`BSKYBAN_AUDIT`, `XDG_STATE_HOME` if absolute, `BSKYBAN_THEME`, `BROWSER`, `NO_COLOR`),
+(with `BSKYBAN_BORING` replacing Go's `BSKYBAN_FANCY`; see below),
 command names, flag names/defaults/bounds, exit codes (0/1/2), `state.json` / `audit.jsonl` formats,
 stdout of `feed --list [--json]`, and the request sequence sent to the PDS.
 
@@ -133,7 +134,13 @@ Unlike Go, the TUI asks for alternate scroll mode (`ESC[?1007h`), so the wheel s
 The TUI says `rsbsky` where Go says `bskyban`, and shows the short build commit at the right edge (`+` for uncommitted changes). State paths and `BSKYBAN_*` variables keep their names.
 
 ## Status messages & motion
-Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Setting `BSKYBAN_MOTION=0` turns off UI animations: status messages clear after 3 seconds without dimming, and the `--fancy` new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `BSKYBAN_MOTION=0` and `NO_COLOR`).
+Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Newly inserted posts highlight and fade over 1 second by default (Go kept this behind `--fancy` at 2 seconds). `--fancy` / `BSKYBAN_FANCY` have been removed and replaced by `--boring` / `BSKYBAN_BORING=1` (and `config.json`'s `boring` key), which disables fancy highlights and animations. Setting `BSKYBAN_MOTION=0` also turns off UI animations: status messages clear after 3 seconds without dimming, and the new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `--boring`, `BSKYBAN_MOTION=0`, and `NO_COLOR`).
+
+## Footer hints & `?` help overlay
+Unlike Go, each main view shows a short footer that fits one row at 80 columns and ends with `? help`. Pressing `?` opens a plain centered overlay listing every key grouped by function; any key closes it without acting (`Ctrl+C` closes and quits), and `?` types normally in the composer. Save-retry, link-picker, and composer hints remain visible in full.
+
+## Panel scrollbar
+Unlike Go, overflowing right-hand/posts panels draw a one-column scrollbar (`┃` bold thumb, `│` dim track) instead of `[pct%]` in the title row. Side by side, it sits in the 4-column gap between panels (column `lw + 2`); when stacked on narrow terminals, it sits in the rightmost column beside the posts section only (leaving a blank gap column so text and links never overlap).
 
 ## `rsbsky`-specific additions
 - **`rsbsky timeline [--author ACTOR]... [--since DUR|RFC3339] [-n N] [--json] [--no-reposts] [--no-replies] [--has-links] [--links]`:** a read-only headless command that exports posts from your home (`Following`) timeline—or from one or more specific accounts via `app.bsky.feed.getAuthorFeed` when `--author` is passed—as plain text or compact JSON Lines for scripting and summarization (ignores `BSKYBAN_THEME` and never writes `state.json` or `audit.jsonl`). JSONL entries include a deduplicated `links` array of external article URLs (from link cards, inline text, and quoted posts); `--has-links` filters to posts with external URLs, and `--links` prints only deduplicated external URLs. `rsbsky feed --list [--json]` remains strictly Go-compatible (repost candidates only).

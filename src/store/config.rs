@@ -27,7 +27,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fancy: Option<bool>,
+    pub boring: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,7 +138,7 @@ mod tests {
             handle: Some("alice.bsky.social".into()),
             pds: Some("https://bsky.social".into()),
             theme: Some("dracula".into()),
-            fancy: Some(true),
+            boring: Some(true),
             motion: Some(false),
             browser: Some("firefox".into()),
             ..Default::default()

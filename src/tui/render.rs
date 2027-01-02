@@ -246,21 +246,10 @@ impl FeedApp {
         rows
     }
 
-    /// Posts-panel scroll position as `[34%]`, or nothing if everything fits.
-    fn scroll_pos(&self, rl: &[PLine], now: Now) -> Option<Span<'static>> {
-        let n = rl.len();
-        let av = self.right_avail(now);
-        if n <= av {
-            return None;
-        }
-        let pct = self.scroll.min(n - av) * 100 / (n - av).max(1);
-        Some(span(format!("   [{pct}%]"), self.theme.dim_style()))
-    }
-
-    fn tab_bar(&self, rl: &[PLine], now: Now) -> Line<'static> {
+    fn tab_bar(&self) -> Line<'static> {
         let th = &self.theme;
         if let Some(b) = &self.follows {
-            let mut spans = vec![
+            let spans = vec![
                 span("rsbsky", th.title()),
                 span("   ", Style::new()),
                 span(
@@ -268,7 +257,6 @@ impl FeedApp {
                     th.heading_style(),
                 ),
             ];
-            spans.extend(self.scroll_pos(rl, now));
             return Line::from(spans);
         }
         if self.tabs.len() == 1 {
@@ -279,7 +267,6 @@ impl FeedApp {
             if self.refresh_err.is_some() {
                 spans.push(span("   ⚠ refresh failed", th.warn_style()));
             }
-            spans.extend(self.scroll_pos(rl, now));
             return Line::from(spans);
         }
         let mut spans = vec![span("rsbsky", th.title())];
@@ -308,7 +295,6 @@ impl FeedApp {
         if self.refresh_err.is_some() {
             spans.push(span("   ⚠ refresh failed", th.warn_style()));
         }
-        spans.extend(self.scroll_pos(rl, now));
         Line::from(spans)
     }
 }
@@ -325,7 +311,7 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
         app.right_lines(now)
     };
 
-    let title = app.tab_bar(&rl, now);
+    let title = app.tab_bar();
     buf.set_line(area.x, area.y, &title, area.width);
     // the commit sits at the right edge, and gives way to the title on narrow terminals
     let commit_width = width(app.commit);
@@ -525,7 +511,257 @@ pub fn render(app: &FeedApp, buf: &mut Buffer, now: Now) -> Vec<LinkRegion> {
             buf.set_line(area.x, area.y + (footer_top + k) as u16, line, area.width);
         }
     }
+    if app.show_help {
+        draw_help(app, buf, area);
+        links.clear();
+    }
     links
+}
+
+/// Computes `(thumb_start, thumb_len)` in rows for a scrollbar with `total > view`.
+pub(crate) fn scrollbar_thumb(total: usize, view: usize, offset: usize) -> (usize, usize) {
+    if view == 0 || total <= view {
+        return (0, 0);
+    }
+    let thumb_len = ((view * view) / total).clamp(1, view.saturating_sub(1).max(1));
+    let max_off = total - view;
+    let clamped = offset.min(max_off);
+    let travel = view - thumb_len;
+    let start = if clamped == 0 {
+        0
+    } else if clamped == max_off {
+        travel
+    } else {
+        (clamped * travel + max_off / 2) / max_off
+    };
+    (start, thumb_len)
+}
+
+fn draw_scrollbar(
+    buf: &mut Buffer,
+    x: u16,
+    y_top: u16,
+    view: usize,
+    total: usize,
+    offset: usize,
+    th: &super::theme::Theme,
+) {
+    let (start, len) = scrollbar_thumb(total, view, offset);
+    if len == 0 {
+        return;
+    }
+    let thumb_style = th.title();
+    let track_style = th.dim_style();
+    for row in 0..view {
+        let (sym, st) = if row >= start && row < start + len {
+            ("┃", thumb_style)
+        } else {
+            ("│", track_style)
+        };
+        let cell = &mut buf[(x, y_top + row as u16)];
+        cell.set_symbol(sym);
+        cell.set_style(st);
+    }
+}
+
+type HelpGroup = (&'static str, Vec<(&'static str, &'static str)>);
+
+fn help_groups(app: &FeedApp) -> Vec<HelpGroup> {
+    if app.follows.is_some() {
+        return vec![(
+            "Follows browser",
+            vec![
+                ("← → / h l", "prev / next account"),
+                ("Home / End", "first / last"),
+                ("↑ ↓ / PgUp PgDn", "scroll posts"),
+                ("Enter / o", "open profile"),
+                ("R", "retry"),
+                ("Esc / q", "close"),
+            ],
+        )];
+    }
+    let mut nav = vec![
+        ("↑ ↓ / PgUp PgDn", "move or scroll"),
+        ("Home / End", "first / last"),
+    ];
+    if app.has_timeline {
+        nav.push(("→ / Esc", "open / close post"));
+        nav.push(("← →", "prev / next"));
+    } else {
+        nav.push(("← → / h l", "prev / next"));
+    }
+    if app.tabs.len() > 1 {
+        nav.push(("Tab", "switch tab"));
+    }
+    if app.has_timeline {
+        nav.push(("R", "refresh"));
+    }
+
+    let decide = if app.tabs.len() > 1 || !app.has_timeline {
+        ("b / f / k / s", "block / follow / keep / skip")
+    } else {
+        ("b / f / k", "block / follow / keep")
+    };
+    let moderate = vec![
+        decide,
+        ("u / U", "unfollow / undo"),
+        ("F", "browse follows"),
+    ];
+
+    let mut groups = vec![("Navigate", nav), ("Moderate", moderate)];
+    if app.has_timeline {
+        groups.push((
+            "Posts & Links",
+            vec![
+                ("n", "new post"),
+                ("r", "reply"),
+                ("t", "share / quote / repost"),
+                ("h", "like / unlike"),
+                ("d", "delete own post"),
+                ("Enter / o", "open link picker"),
+                ("i", "open images"),
+            ],
+        ));
+    }
+    groups.push((
+        "General",
+        vec![("?", "toggle this help"), ("q / Ctrl+C", "quit")],
+    ));
+    groups
+}
+
+/// Renders the plain centered `?` keybinding help overlay over the buffer.
+fn draw_help(app: &FeedApp, buf: &mut Buffer, area: Rect) {
+    if area.width < 10 || area.height < 5 {
+        return;
+    }
+    let th = &app.theme;
+    let groups = help_groups(app);
+    let key_w = groups
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|(k, _)| width(k)))
+        .max()
+        .unwrap_or(1);
+
+    let format_group = |title: &str, rows: &[(&str, &str)]| -> Vec<(String, Style)> {
+        let mut out = vec![(title.to_string(), th.heading_style())];
+        for (k, desc) in rows {
+            out.push((format!("{}  {desc}", pad(k, key_w)), th.base()));
+        }
+        out
+    };
+
+    let two_col = area.width >= 76 && groups.len() >= 3;
+    let inner_lines: Vec<Line<'static>> = if two_col {
+        // Put Navigate + Moderate on the left; Posts & Links + General on the right.
+        let mut left = Vec::new();
+        for (i, (title, rows)) in groups[..2].iter().enumerate() {
+            if i > 0 {
+                left.push((String::new(), th.base()));
+            }
+            left.extend(format_group(title, rows));
+        }
+        let mut right = Vec::new();
+        for (i, (title, rows)) in groups[2..].iter().enumerate() {
+            if i > 0 {
+                right.push((String::new(), th.base()));
+            }
+            right.extend(format_group(title, rows));
+        }
+        let left_w = left
+            .iter()
+            .map(|(s, _)| width(s))
+            .max()
+            .unwrap_or(1)
+            .max(18);
+        let gap = 3usize;
+        let n = left.len().max(right.len());
+        let mut lines = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut spans = Vec::new();
+            if let Some((ls, lst)) = left.get(i) {
+                spans.push(span(pad(ls, left_w), *lst));
+            } else {
+                spans.push(span(" ".repeat(left_w), th.base()));
+            }
+            if let Some((rs, rst)) = right.get(i) {
+                spans.push(span(" ".repeat(gap), th.base()));
+                spans.push(span(rs.clone(), *rst));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    } else {
+        let mut lines = Vec::new();
+        for (i, (title, rows)) in groups.iter().enumerate() {
+            if i > 0 {
+                lines.push(Line::default());
+            }
+            for (s, st) in format_group(title, rows) {
+                lines.push(Line::from(span(s, st)));
+            }
+        }
+        lines
+    };
+
+    let close_hint = "Press any key to close";
+    let content_w = inner_lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .max(width(close_hint));
+    let box_w = ((content_w + 4) as u16).min(area.width).max(10);
+    let max_body = area.height.saturating_sub(4) as usize;
+    let body_h = inner_lines.len().min(max_body);
+    let has_close_row = inner_lines.len() + 4 <= area.height as usize;
+    let box_h = ((body_h + if has_close_row { 4 } else { 2 }) as u16).min(area.height);
+    let x0 = area.x + (area.width.saturating_sub(box_w)) / 2;
+    let y0 = area.y + (area.height.saturating_sub(box_h)) / 2;
+    let inner_w = box_w.saturating_sub(2) as usize;
+
+    let box_rect = Rect::new(x0, y0, box_w, box_h);
+    buf.set_style(box_rect, th.base());
+    for y in y0..y0 + box_h {
+        for x in x0..x0 + box_w {
+            buf[(x, y)].set_symbol(" ");
+        }
+    }
+
+    let border = th.dim_style();
+    let title_text = " Help ";
+    let title_w = width(title_text);
+    let top_line = if inner_w > title_w {
+        Line::from(vec![
+            span("┌─", border),
+            span(title_text, th.title()),
+            span("─".repeat(inner_w - title_w - 1), border),
+            span("┐", border),
+        ])
+    } else {
+        Line::from(span(format!("┌{}┐", "─".repeat(inner_w)), border))
+    };
+    buf.set_line(x0, y0, &top_line, box_w);
+
+    for (row, line) in inner_lines.iter().take(body_h).enumerate() {
+        let y = y0 + 1 + row as u16;
+        buf.set_string(x0, y, "│", border);
+        buf.set_line(x0 + 2, y, line, box_w.saturating_sub(4));
+        buf.set_string(x0 + box_w - 1, y, "│", border);
+    }
+    if has_close_row {
+        let blank_y = y0 + 1 + body_h as u16;
+        buf.set_string(x0, blank_y, "│", border);
+        buf.set_string(x0 + box_w - 1, blank_y, "│", border);
+
+        let hint_y = blank_y + 1;
+        buf.set_string(x0, hint_y, "│", border);
+        let hint = truncate_width(close_hint, inner_w.saturating_sub(2));
+        buf.set_string(x0 + 2, hint_y, hint, th.dim_style());
+        buf.set_string(x0 + box_w - 1, hint_y, "│", border);
+    }
+    let bot_y = y0 + box_h - 1;
+    buf.set_string(x0, bot_y, format!("└{}┘", "─".repeat(inner_w)), border);
 }
 
 /// Renders the single-line compose input with a visible cursor cell, horizontally
@@ -722,21 +958,45 @@ fn draw_panels(
     let limit = top + rows;
     if stacked {
         let w = area.width;
-        for l in left
-            .iter()
-            .chain(std::iter::once(&PLine::blank()))
-            .chain(right.iter().copied())
-        {
+        for l in &left {
             if y >= limit {
                 break;
             }
             draw_pline(buf, area.x, area.y + y as u16, w, l, links);
             y += 1;
         }
+        if y >= limit {
+            return;
+        }
+        // blank separator row between profile and posts
+        y += 1;
+        let posts_top = y;
+        let vis = limit.saturating_sub(posts_top).min(av);
+        let has_bar = rl.len() > vis && vis > 0 && area.width >= 3;
+        let max_w = if has_bar { area.width - 2 } else { area.width };
+        for l in right.iter().take(vis) {
+            if y >= limit {
+                break;
+            }
+            draw_pline(buf, area.x, area.y + y as u16, max_w, l, links);
+            y += 1;
+        }
+        if has_bar {
+            draw_scrollbar(
+                buf,
+                area.x + area.width - 1,
+                area.y + posts_top as u16,
+                vis,
+                rl.len(),
+                off,
+                &app.theme,
+            );
+        }
         return;
     }
     let rx = area.x + (lw + super::feed::PANEL_GAP) as u16;
     let rw = area.width.saturating_sub(rx - area.x);
+    let vis = av.min(rows);
     for i in 0..left.len().max(right.len()) {
         if y >= limit {
             break;
@@ -755,6 +1015,17 @@ fn draw_panels(
             draw_pline(buf, rx, area.y + y as u16, rw, l, links);
         }
         y += 1;
+    }
+    if rl.len() > vis && vis > 0 {
+        draw_scrollbar(
+            buf,
+            area.x + (lw + 2) as u16,
+            area.y + top as u16,
+            vis,
+            rl.len(),
+            off,
+            &app.theme,
+        );
     }
 }
 
@@ -885,9 +1156,9 @@ mod tests {
             "",
             "",
             "",
-            "↑ ↓ move  → post  b block  f follow  k keep  u unfollow  U undo",
-            "tab switch  r reply  t share  h like  enter/o open link  n new post",
-            "R refresh  F following  q quit",
+            "",
+            "",
+            "↑ ↓ move  → post  b/f/k decide  tab switch  R refresh  ? help  q quit",
         ];
         for (i, want) in expected.iter().enumerate() {
             assert_eq!(rows[i], *want, "row {i}");
@@ -1024,17 +1295,15 @@ mod tests {
         a.status = "checking for new posts…".into();
         let rows = draw(&a).0;
         assert_eq!(
-            &rows[19..],
+            &rows[21..],
             [
                 "error: refresh: boom",
                 "checking for new posts…",
-                "↑ ↓ move  → post  b block  f follow  k keep  u unfollow  U undo",
-                "tab switch  r reply  t share  h like  enter/o open link  n new post",
-                "R refresh  F following  q quit"
+                "↑ ↓ move  → post  b/f/k decide  tab switch  R refresh  ? help  q quit"
             ]
         );
         a.more_busy = true;
-        assert_eq!(draw(&a).0[20], "loading more…");
+        assert_eq!(draw(&a).0[22], "loading more…");
     }
 
     #[test]
@@ -1088,14 +1357,14 @@ mod tests {
         assert!(rows[2].ends_with('…'), "{}", rows[2]);
         assert!(rows[2].chars().count() <= 42);
         let hints = a.hint_lines();
-        assert!(hints.len() >= 3, "{hints:?}");
+        assert!(hints.len() >= 2, "{hints:?}");
         assert_eq!(
             &rows[14 - hints.len()..],
             hints.as_slice(),
             "hints are pinned to the bottom rows"
         );
         assert!(hints.iter().all(|l| l.chars().count() <= 42));
-        assert_eq!(hints[0], "↑ ↓ move  → post  b block  f follow");
+        assert_eq!(hints[0], "↑ ↓ move  → post  b/f/k decide  tab switch");
     }
 
     #[test]
@@ -1153,19 +1422,15 @@ mod tests {
         assert!(rows[6].starts_with("┃ "), "text lines carry the bar too");
         assert!(!rows[9].starts_with('┃'));
         let mut buf = Buffer::empty(Rect::new(0, 0, 70, 24));
-        render(&a, &mut buf, t0.plus(Duration::from_millis(1500)));
+        render(&a, &mut buf, t0.plus(Duration::from_millis(600)));
         assert_ne!(
             buf[(0, 5)].style().fg,
             a.theme.fresh.first().copied(),
             "colour has moved down the ramp"
         );
         let mut buf = Buffer::empty(Rect::new(0, 0, 70, 24));
-        render(&a, &mut buf, t0.plus(Duration::from_secs(3)));
-        assert_eq!(
-            buf[(0, 5)].symbol(),
-            " ",
-            "highlight gone after two seconds"
-        );
+        render(&a, &mut buf, t0.plus(Duration::from_millis(1100)));
+        assert_eq!(buf[(0, 5)].symbol(), " ", "highlight gone after one second");
     }
 
     #[test]
@@ -1340,11 +1605,10 @@ mod detail_tests {
         }
         let hints = a.hint_lines();
         assert_eq!(&r[30 - hints.len()..], hints.as_slice());
-        assert!(
-            hints[0].starts_with("← → prev/next  ↑ ↓ scroll  esc back  b block"),
-            "{hints:?}"
+        assert_eq!(
+            hints,
+            ["← → prev/next · ↑ ↓ scroll · esc back · o open · b/f/k decide · ? help · q quit"]
         );
-        assert!(hints.last().unwrap().ends_with("F following  q quit"));
         // the current post (also in the author's recent posts) is not repeated there
         assert_eq!(
             r.iter()
@@ -1527,22 +1791,36 @@ mod detail_tests {
             ),
         );
         let (r, _) = rows(&a);
-        assert!(r[0].ends_with("[0%]"), "{}", r[0]);
+        assert!(!r[0].contains('%'), "no [pct%] in title: {}", r[0]);
         assert!(r.iter().any(|l| l.contains("This post · 1 of 3")));
+        let bar_x = (a.panel_widths().0 + 2) as u16;
+        let mut buf_top = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+        render(&a, &mut buf_top, now());
+        assert_eq!(buf_top[(bar_x, 2)].symbol(), "┃", "thumb starts at top");
+
         a.scroll = 6;
         let (r, _) = rows(&a);
         assert!(
             !r.iter().any(|l| l.contains("This post")),
             "scrolled past the top of the panel"
         );
-        assert!(r[0].contains('%') && !r[0].ends_with("[0%]"), "{}", r[0]);
+        assert!(!r[0].contains('%'), "no [pct%] in title: {}", r[0]);
         a.scroll = 10_000;
         let (r, _) = rows(&a);
-        assert!(r[0].ends_with("[100%]"), "{}", r[0]);
+        assert!(!r[0].contains('%'), "no [pct%] in title: {}", r[0]);
         assert!(
             r.iter().any(|l| l.contains("recent number 11")),
             "the end is reachable"
         );
+        let mut buf_end = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+        render(&a, &mut buf_end, now());
+        let vis = a.right_avail(now()).min(16 - 4);
+        assert_eq!(
+            buf_end[(bar_x, 2 + vis as u16 - 1)].symbol(),
+            "┃",
+            "thumb reaches bottom"
+        );
+        assert_eq!(buf_end[(bar_x, 2)].symbol(), "│", "track shown above thumb");
     }
 
     #[test]
@@ -1698,7 +1976,7 @@ mod action_tests {
         );
         assert_eq!(
             r.last().unwrap(),
-            "← → move · ↑ ↓ scroll · enter open profile · esc back"
+            "← → move · ↑ ↓ scroll · enter open profile · esc back · ? help"
         );
 
         // Without a cursor, no trailing '+' is shown.
@@ -1737,7 +2015,11 @@ mod action_tests {
             ),
         );
         let r = rows(&a);
-        assert!(r[0].ends_with("[0%]"), "{}", r[0]);
+        assert!(!r[0].contains('%'), "no [pct%] in title: {}", r[0]);
+        let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+        render(&a, &mut buf, now());
+        let bar_x = (a.panel_widths().0 + 2) as u16;
+        assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
         assert!(
             r.iter().any(|l| l.contains("loading profile…")),
             "profile placeholder shown until loaded"
@@ -1973,7 +2255,7 @@ mod tab_and_review_tests {
         assert_eq!(buf[(rep_x, 0)].style().fg, a.theme.dim);
         assert_eq!(buf[(warn_x, 0)].style().fg, a.theme.warn);
 
-        // Switching to Reposts flips underline/dim and shows scroll_pos when scrollable.
+        // Switching to Reposts flips underline/dim and shows the scrollbar instead of [pct%].
         a.tab = 1;
         a.posts.insert(
             "did:c0".into(),
@@ -1988,12 +2270,12 @@ mod tab_and_review_tests {
             ),
         );
         let (buf, lines, _) = draw_tb(&a);
-        assert!(
-            lines[0].starts_with("rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed")
-                && lines[0].ends_with("[0%]"),
-            "{}",
-            lines[0]
+        assert_eq!(
+            lines[0],
+            "rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
         );
+        let bar_x = (a.panel_widths().0 + 2) as u16;
+        assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
         assert!(
             !buf[(fol_x, 0)]
                 .style()
@@ -2053,7 +2335,11 @@ mod tab_and_review_tests {
                 .any(|l| l.url == "https://bsky.app/profile/c0.test/post/rp1")
         );
         let hints = a.hint_lines().join(" ");
-        assert!(hints.contains("s skip") && hints.contains("tab switch"));
+        assert!(
+            hints.contains("b/f/k/s decide")
+                && hints.contains("tab switch")
+                && hints.contains("? help")
+        );
 
         // Handled-state badges render in the left panel.
         for (decision, badge) in [
@@ -2114,14 +2400,17 @@ mod tab_and_review_tests {
                     .collect(),
             ),
         );
-        let (_, lines, _) = draw_tb(&a);
-        assert!(lines[0].starts_with("rsbsky review   [0%]"), "{}", lines[0]);
-        assert_eq!(lines[2], format!("{:<52}Recent posts", "Fiona  1 of 2"));
+        let (buf, lines, _) = draw_tb(&a);
+        assert_eq!(lines[0], "rsbsky review");
+        let bar_x = (a.panel_widths().0 + 2) as u16;
+        assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
+        assert_eq!(lines[2], format!("{:<50}┃ Recent posts", "Fiona  1 of 2"));
         let all = lines.join("\n");
         assert!(!all.contains("Reposted by") && !all.contains("Reposted post"));
         let hints = a.hint_lines().join(" ");
         assert!(
-            hints.contains("s skip")
+            hints.contains("b/f/k/s decide")
+                && hints.contains("? help")
                 && !hints.contains("tab switch")
                 && !hints.contains("R refresh")
                 && !hints.contains("open link"),
@@ -2342,14 +2631,7 @@ mod compose_and_posts_tests {
         let (_, lines) = draw_tb(&a);
         assert_eq!(lines[0], "rsbsky posts");
         let hints = a.hint_lines().join(" ");
-        for want in [
-            "d delete",
-            "r reply",
-            "t share",
-            "h like",
-            "n new post",
-            "R refresh",
-        ] {
+        for want in ["d delete", "n new post", "R refresh", "? help", "q quit"] {
             assert!(hints.contains(want), "missing {want:?} in {hints}");
         }
         assert!(!hints.contains("tab switch"), "{hints}");
@@ -2362,7 +2644,7 @@ mod compose_and_posts_tests {
         assert_eq!(draw_tb(&a).1[0], "rsbsky posts (+2 new)");
         a.new_posts.clear();
 
-        // Scrollable detail view shows [pct%] on single-tab header.
+        // Scrollable detail view shows scrollbar instead of [pct%] on single-tab header.
         a.in_post = true;
         a.posts.insert(
             "did:me".into(),
@@ -2376,7 +2658,10 @@ mod compose_and_posts_tests {
                     .collect(),
             ),
         );
-        assert_eq!(draw_tb(&a).1[0], "rsbsky posts   [0%]");
+        let (buf, lines) = draw_tb(&a);
+        assert_eq!(lines[0], "rsbsky posts");
+        let bar_x = (a.panel_widths().0 + 2) as u16;
+        assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
     }
 
     #[test]
@@ -2589,5 +2874,276 @@ mod compose_and_posts_tests {
         let (buf, lines) = draw_at(&a, t0);
         let (xd, yd) = heart_pos(&lines, "(you liked this)");
         assert_eq!(buf[(xd, yd)].style().fg, Some(ratatui::style::Color::Reset));
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_and_help_tests {
+    use super::*;
+    use crate::bsky::{Post, Profile};
+    use crate::tui::feed::{FollowsBrowser, Msg, PostsSlot, ProfileSlot};
+    use crate::tui::theme::{NAMES, Theme};
+    use chrono::{Duration as Cd, TimeZone, Utc};
+    use std::time::Duration;
+
+    fn now() -> Now {
+        Now {
+            mono: std::time::Instant::now(),
+            wall: Utc.with_ymd_and_hms(2026, 11, 4, 12, 0, 0).unwrap(),
+        }
+    }
+
+    fn prof(did: &str, handle: &str, name: &str) -> Profile {
+        Profile {
+            did: did.into(),
+            handle: handle.into(),
+            display_name: name.into(),
+            description: "Bio line with https://example.com/bio".into(),
+            avatar: "https://cdn/av.jpg".into(),
+            created_at: (now().wall - Cd::days(400)).to_rfc3339(),
+            followers_count: 100,
+            follows_count: 50,
+            posts_count: 200,
+            ..Default::default()
+        }
+    }
+
+    fn long_posts(n: usize) -> Vec<Post> {
+        (0..n)
+            .map(|i| Post {
+                text: format!(
+                    "post {i} with a long URL https://example.com/very/long/path/segment/{i}/end/here/ok"
+                ),
+                created_at: (now().wall - Cd::hours(i as i64 + 1)).to_rfc3339(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn draw_buf(a: &FeedApp) -> (Buffer, Vec<String>, Vec<LinkRegion>) {
+        let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+        let links = render(a, &mut buf, now());
+        let lines = buffer_text(&buf);
+        (buf, lines, links)
+    }
+
+    fn detail_app(w: u16, h: u16, post_count: usize) -> FeedApp {
+        let mut a = FeedApp::new_feed(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            true,
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        a.follow_loading = false;
+        a.loading = false;
+        let p = prof("did:a", "alice.test", "Alice");
+        let mut it = FeedItem {
+            uri: "at://did:a/app.bsky.feed.post/p1".into(),
+            author: p.clone(),
+            ..Default::default()
+        };
+        it.post.text = "Selected post".into();
+        it.post.created_at = (now().wall - Cd::minutes(5)).to_rfc3339();
+        a.items = vec![it];
+        a.in_post = true;
+        a.profiles
+            .insert("did:a".into(), ProfileSlot::Loaded(Box::new(p)));
+        a.posts
+            .insert("did:a".into(), PostsSlot::Loaded(long_posts(post_count)));
+        a.on_msg(Msg::Resize(w, h), now());
+        a
+    }
+
+    #[test]
+    fn scrollbar_thumb_math_covers_edges_and_small_viewports() {
+        assert_eq!(scrollbar_thumb(10, 10, 0), (0, 0));
+        assert_eq!(scrollbar_thumb(5, 10, 0), (0, 0));
+        assert_eq!(scrollbar_thumb(10, 0, 0), (0, 0));
+        // Minimal overflow keeps thumb strictly smaller than track when view >= 2.
+        let (s0, len) = scrollbar_thumb(11, 10, 0);
+        assert_eq!(s0, 0);
+        assert!((1..=9).contains(&len), "len={len}");
+        assert_eq!(scrollbar_thumb(11, 10, 1).0, 10 - len);
+        // Single-row viewport clamps thumb length to 1.
+        assert_eq!(scrollbar_thumb(5, 1, 0), (0, 1));
+        assert_eq!(scrollbar_thumb(5, 1, 4), (0, 1));
+        // Middle offset sits between top and bottom.
+        let (mid, mlen) = scrollbar_thumb(100, 10, 45);
+        assert_eq!(mlen, 1);
+        assert!(mid > 0 && mid < 9, "mid={mid}");
+    }
+
+    #[test]
+    fn scrollbar_side_by_side_and_stacked_never_cover_text_or_links() {
+        // Side-by-side at 120 cols: bar sits in gap col lw + 2, absent when content fits.
+        let a_fit = detail_app(120, 40, 1);
+        let (buf, lines, _) = draw_buf(&a_fit);
+        let bar_x = (a_fit.panel_widths().0 + 2) as u16;
+        assert!(!lines[0].contains('%'));
+        assert!(
+            (2..35).all(|y| buf[(bar_x, y)].symbol() == " "),
+            "no scrollbar when fitting"
+        );
+
+        let mut a_120 = detail_app(120, 20, 20);
+        let (buf, lines, links) = draw_buf(&a_120);
+        assert!(!lines[0].contains('%'));
+        assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
+        assert!(
+            links.iter().all(|l| bar_x < l.x || bar_x >= l.x + l.len),
+            "scrollbar must not overlap links: bar_x={bar_x} links={links:?}"
+        );
+        a_120.scroll = 1000;
+        let (buf, _, _) = draw_buf(&a_120);
+        let vis = a_120.right_avail(now()).min(20 - 4);
+        assert_eq!(buf[(bar_x, 2)].symbol(), "│");
+        assert_eq!(buf[(bar_x, 2 + vis as u16 - 1)].symbol(), "┃");
+
+        // Stacked at 80 cols: bar sits in col 79 beside posts only, never over profile or links.
+        let mut a_80 = detail_app(80, 30, 20);
+        let (buf, lines, links) = draw_buf(&a_80);
+        assert!(!lines[0].contains('%'));
+        let posts_top = lines
+            .iter()
+            .position(|l| l.starts_with("▸ This post"))
+            .unwrap() as u16;
+        assert!(
+            (2..posts_top).all(|y| buf[(79, y)].symbol() == " "),
+            "profile rows must not have a scrollbar"
+        );
+        assert_eq!(buf[(79, posts_top)].symbol(), "┃");
+        assert!(
+            links.iter().all(|l| l.x + l.len <= 78),
+            "stacked links must stay clear of gap col 78 and scrollbar col 79: {links:?}"
+        );
+        assert!(
+            (posts_top..27).all(|y| buf[(78, y)].symbol() == " "),
+            "gap col 78 must stay empty beside posts"
+        );
+        a_80.scroll = 1000;
+        let (buf, _, _) = draw_buf(&a_80);
+        assert_eq!(buf[(79, posts_top)].symbol(), "│");
+    }
+
+    #[test]
+    fn scrollbar_works_in_reposts_review_follows_and_all_themes_and_no_color() {
+        // Follows browser stacked at 80 cols.
+        let mut a = detail_app(80, 30, 20);
+        a.in_post = false;
+        a.follows = Some(FollowsBrowser {
+            req: 1,
+            actor: prof("did:a", "alice.test", "Alice"),
+            accounts: vec![prof("did:a", "alice.test", "Alice")],
+            cursor: String::new(),
+            selected: 0,
+            loading: false,
+            loaded: true,
+        });
+        let (buf, lines, links) = draw_buf(&a);
+        let rp_top = lines
+            .iter()
+            .position(|l| l.starts_with("Recent posts"))
+            .unwrap() as u16;
+        assert_eq!(buf[(79, rp_top)].symbol(), "┃");
+        assert!(links.iter().all(|l| l.x + l.len <= 78));
+
+        // Reposts tab side-by-side at 120 cols.
+        a.follows = None;
+        a.list = vec![prof("did:a", "alice.test", "Alice")];
+        a.tab = 1;
+        a.on_msg(Msg::Resize(120, 20), now());
+        let (buf, lines, _) = draw_buf(&a);
+        assert!(!lines[0].contains('%'));
+        assert_eq!(buf[((a.panel_widths().0 + 2) as u16, 2)].symbol(), "┃");
+
+        // Review mode stacked at 80 cols.
+        let mut r = FeedApp::new_review(
+            Theme::named("dark", true, true),
+            false,
+            "did:me",
+            "me.test",
+            crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        r.loading = false;
+        r.list = vec![prof("did:f", "f.test", "Fiona")];
+        r.profiles.insert(
+            "did:f".into(),
+            ProfileSlot::Loaded(Box::new(prof("did:f", "f.test", "Fiona"))),
+        );
+        r.posts
+            .insert("did:f".into(), PostsSlot::Loaded(long_posts(20)));
+        r.on_msg(Msg::Resize(80, 30), now());
+        let (buf, lines, _) = draw_buf(&r);
+        let rp_top = lines
+            .iter()
+            .position(|l| l.starts_with("Recent posts"))
+            .unwrap() as u16;
+        assert_eq!(buf[(79, rp_top)].symbol(), "┃");
+
+        // All 6 themes and NO_COLOR draw bold ┃ thumb and │ track.
+        for name in NAMES {
+            for color in [true, false] {
+                let mut t = detail_app(120, 20, 20);
+                t.theme = Theme::named(name, true, color);
+                let (buf, _, _) = draw_buf(&t);
+                let bar_x = (t.panel_widths().0 + 2) as u16;
+                let thumb = &buf[(bar_x, 2)];
+                assert_eq!(thumb.symbol(), "┃", "{name} color={color}");
+                assert!(
+                    thumb.style().add_modifier.contains(Modifier::BOLD),
+                    "{name} color={color}"
+                );
+                assert_eq!(buf[(bar_x, 15)].symbol(), "│", "{name} color={color}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_overlay_renders_at_80_and_120_and_clears_links() {
+        for w in [80u16, 120u16] {
+            let mut a = detail_app(w, 24, 3);
+            a.show_help = true;
+            let (_buf, lines, links) = draw_buf(&a);
+            assert!(links.is_empty(), "help overlay suppresses OSC 8 links");
+            let joined = lines.join("\n");
+            for want in [
+                "Help",
+                "Navigate",
+                "Moderate",
+                "Posts & Links",
+                "General",
+                "Press any key to close",
+            ] {
+                assert!(
+                    joined.contains(want),
+                    "width={w} missing {want:?}:\n{joined}"
+                );
+            }
+            assert!(lines.iter().all(|l| width(l) <= w as usize));
+        }
+
+        // Tiny terminal does not panic.
+        let mut tiny = detail_app(6, 4, 1);
+        tiny.show_help = true;
+        let _ = draw_buf(&tiny);
+
+        // Follows browser shows its own concise group.
+        let mut f = detail_app(80, 24, 1);
+        f.follows = Some(FollowsBrowser {
+            req: 1,
+            actor: prof("did:a", "alice.test", "Alice"),
+            accounts: vec![],
+            cursor: String::new(),
+            selected: 0,
+            loading: false,
+            loaded: true,
+        });
+        f.show_help = true;
+        let (_, lines, _) = draw_buf(&f);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Follows browser") && joined.contains("open profile"));
     }
 }

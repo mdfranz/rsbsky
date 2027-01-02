@@ -18,7 +18,7 @@ async fn run_cli(pds_url: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Ou
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("BSKYBAN_THEME")
-        .env_remove("BSKYBAN_FANCY")
+        .env_remove("BSKYBAN_BORING")
         .env("BSKY_HANDLE", "me.test")
         .env("BSKY_APP_PASSWORD", "pw")
         .env("BSKY_PDS", pds_url)
@@ -158,7 +158,7 @@ async fn posts_without_terminal_logs_in_and_reports_tty_error() {
         .mount(&server)
         .await;
 
-    for args in [&["posts"][..], &["posts", "--refresh", "0", "--fancy"][..]] {
+    for args in [&["posts"][..], &["posts", "--refresh", "0", "--boring"][..]] {
         let out = run_cli(&server.uri(), args, &[]).await;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -244,7 +244,7 @@ async fn run_cli_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("BSKYBAN_THEME")
-        .env_remove("BSKYBAN_FANCY")
+        .env_remove("BSKYBAN_BORING")
         .env("BSKY_HANDLE", "me.test")
         .env("BSKY_APP_PASSWORD", "pw")
         .env("BSKY_PDS", pds_url)
@@ -722,7 +722,7 @@ async fn config_command_and_precedence_work_end_to_end() {
             .env_remove("BSKY_APP_PASSWORD")
             .env_remove("BSKY_PDS")
             .env_remove("BSKYBAN_THEME")
-            .env_remove("BSKYBAN_FANCY")
+            .env_remove("BSKYBAN_BORING")
             .env_remove("BSKYBAN_MOTION")
             .env("BSKYBAN_CONFIG", &cfg_path)
             .env("BSKYBAN_STATE", &state_path)
@@ -756,7 +756,7 @@ async fn config_command_and_precedence_work_end_to_end() {
             &server.uri(),
             "--theme",
             "dracula",
-            "--fancy",
+            "--boring",
             "true",
             "--motion",
             "false",
