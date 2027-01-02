@@ -8,7 +8,7 @@ Working today (Phases 0-6):
 - `rsbsky review [--since N] [--backlog] [--theme T]` walks through new followers one at a time (`h`/`l`/`←`/`→`, `b f k s u U`, `F`, `q`).
 - `rsbsky posts [--refresh 30s] [--fancy] [--theme T]` opens the single-tab TUI for your own posts and replies (with `n`/`r`/`t`/`h`/`d` and `R` refresh); `rsbsky posts --list|--json [-n N]` prints them without opening the TUI.
 - `rsbsky themes` previews themes, and `rsbsky feed --list [--json] [--pages N] [--backlog]` prints repost authors without opening the TUI.
-- Headless: `log`, `list`, `baseline`, `show`, `block|unblock|follow|unfollow|keep [--dry-run]`, `posts --list|--json [-n N]`, `post|delete-post|like|unlike [--dry-run]`.
+- Headless: `timeline [--author ACTOR]... [--since DUR|RFC3339] [-n N] [--json] [--no-reposts] [--no-replies] [--has-links] [--links]`, `log`, `list`, `baseline`, `show`, `block|unblock|follow|unfollow|keep [--dry-run]`, `posts --list|--json [-n N]`, `post|delete-post|like|unlike [--dry-run]`.
 The TUI title row and `--version` show the short commit (`+` marks uncommitted changes).
 The mouse wheel scrolls in the TUI on terminals that support alternate scroll mode; text selection and link clicks are unaffected.
 Transient status messages dim and clear automatically; set `BSKYBAN_MOTION=0` to disable animations.

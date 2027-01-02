@@ -135,5 +135,8 @@ The TUI says `rsbsky` where Go says `bskyban`, and shows the short build commit 
 ## Status messages & motion
 Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Setting `BSKYBAN_MOTION=0` turns off UI animations: status messages clear after 3 seconds without dimming, and the `--fancy` new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `BSKYBAN_MOTION=0` and `NO_COLOR`).
 
+## `rsbsky`-specific additions
+- **`rsbsky timeline [--author ACTOR]... [--since DUR|RFC3339] [-n N] [--json] [--no-reposts] [--no-replies] [--has-links] [--links]`:** a read-only headless command that exports posts from your home (`Following`) timeline—or from one or more specific accounts via `app.bsky.feed.getAuthorFeed` when `--author` is passed—as plain text or compact JSON Lines for scripting and summarization (ignores `BSKYBAN_THEME` and never writes `state.json` or `audit.jsonl`). JSONL entries include a deduplicated `links` array of external article URLs (from link cards, inline text, and quoted posts); `--has-links` filters to posts with external URLs, and `--links` prints only deduplicated external URLs. `rsbsky feed --list [--json]` remains strictly Go-compatible (repost candidates only).
+
 ## Temporary stubs
 No temporary command stubs remain; all CLI commands and TUI views from Phases 0-6 are implemented. One compatibility-matrix case remains deferred: `themes_preview_tty` (colour escapes differ between lipgloss and raw SGR; covered by unit tests).

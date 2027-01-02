@@ -5,7 +5,9 @@ use serde_json::Value;
 
 use super::client::{Client, Error};
 use super::nz;
-use super::post::{Facet, Post, describe_embed, embed_link, expand_links, view_context};
+use super::post::{
+    Facet, Post, describe_embed, embed_link, expand_links, quote_link, view_context,
+};
 use super::profile::Profile;
 
 #[derive(Deserialize, Default)]
@@ -221,6 +223,7 @@ impl FeedEntry {
             ..Default::default()
         };
         (p.quote, p.quote_uri, p.images) = view_context(&self.post.embed);
+        p.quote_link = quote_link(&self.post.embed);
         if !p.quote.is_empty() {
             // the quote text replaces the bare "[quote post]" marker
             p.attach.retain(|s| s != "[quote post]");
@@ -255,6 +258,16 @@ impl FeedEntry {
                 quotes: p.quote_count,
             },
         }
+    }
+
+    fn timeline_item(&self) -> FeedItem {
+        let mut it = self.item();
+        if self.is_repost() {
+            it.by = self.reason.by.handle.clone();
+            it.reposted_at = self.reason.indexed_at.clone();
+            it.post.repost = false; // this is the original post; `by` says who reposted it
+        }
+        it
     }
 }
 
@@ -299,18 +312,28 @@ impl Client {
             q.push(("cursor", cursor.to_string()));
         }
         let (entries, next) = self.feed_page("app.bsky.feed.getTimeline", &q).await?;
-        let items = entries
-            .iter()
-            .map(|e| {
-                let mut it = e.item();
-                if e.is_repost() {
-                    it.by = e.reason.by.handle.clone();
-                    it.reposted_at = e.reason.indexed_at.clone();
-                    it.post.repost = false; // this is the original post; `by` says who reposted it
-                }
-                it
-            })
-            .collect();
+        let items = entries.iter().map(FeedEntry::timeline_item).collect();
+        Ok((items, next))
+    }
+
+    /// One page of an account's feed (posts, replies, and reposts), newest first, plus the
+    /// cursor for the next page (empty when there is none).
+    pub async fn get_author_feed(
+        &self,
+        actor: &str,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<(Vec<FeedItem>, String), Error> {
+        let mut q = vec![
+            ("actor", actor.to_string()),
+            ("limit", limit.to_string()),
+            ("filter", "posts_with_replies".to_string()),
+        ];
+        if !cursor.is_empty() {
+            q.push(("cursor", cursor.to_string()));
+        }
+        let (entries, next) = self.feed_page("app.bsky.feed.getAuthorFeed", &q).await?;
+        let items = entries.iter().map(FeedEntry::timeline_item).collect();
         Ok((items, next))
     }
 
