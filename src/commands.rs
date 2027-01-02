@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::app::App;
 use crate::bsky::{self, Profile};
 use crate::cli::{CliError, LogArgs, format_post};
+use crate::store::audit::AuditFilter;
 use crate::store::{self, AuditEvent, Snapshot};
 use crate::termtext::{collapse_ws, find_urls, human_age, sanitize, truncate_width};
 
@@ -67,7 +68,8 @@ fn normalize_actor(s: &str) -> String {
 fn parse_since(s: &str) -> Result<Duration, String> {
     if let Some(days) = s.strip_suffix('d') {
         let n: f64 = days.parse().map_err(|_| format!("bad --since {s:?}"))?;
-        return Ok(Duration::milliseconds((n * 24.0 * 3_600_000.0) as i64));
+        return Duration::try_milliseconds((n * 24.0 * 3_600_000.0) as i64)
+            .ok_or_else(|| format!("bad --since {s:?}"));
     }
     humantime::parse_duration(s)
         .ok()
@@ -75,29 +77,7 @@ fn parse_since(s: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("bad --since {s:?} (try 48h or 7d)"))
 }
 
-/// Parses a `--since` cutoff as either an RFC 3339 timestamp, a relative day suffix (`7d`,
-/// `1.5d`), or a `humantime` duration (`24h`, `30m`).
-pub fn parse_since_cutoff(s: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&Utc));
-    }
-    if let Some(days) = s.strip_suffix('d') {
-        let n: f64 = days
-            .parse()
-            .map_err(|_| format!("bad --since {s:?} (try 24h, 7d, or an RFC 3339 timestamp)"))?;
-        if !n.is_finite() || n < 0.0 {
-            return Err(format!(
-                "bad --since {s:?} (try 24h, 7d, or an RFC 3339 timestamp)"
-            ));
-        }
-        return Ok(now - Duration::milliseconds((n * 24.0 * 3_600_000.0) as i64));
-    }
-    humantime::parse_duration(s)
-        .ok()
-        .and_then(|d| Duration::from_std(d).ok())
-        .map(|d| now - d)
-        .ok_or_else(|| format!("bad --since {s:?} (try 24h, 7d, or an RFC 3339 timestamp)"))
-}
+pub use crate::app::parse_since_cutoff;
 
 /// `rsbsky log`: shows the audit log. Needs no login.
 pub fn run_log(
@@ -115,25 +95,19 @@ pub fn run_log(
     };
     let events = store::read_audit(&path).map_err(CliError::Failure)?;
     let cutoff = match args.since.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => Some(Utc::now() - parse_since(s).map_err(CliError::Usage)?),
+        Some(s) => Some(
+            Utc::now()
+                .checked_sub_signed(parse_since(s).map_err(CliError::Usage)?)
+                .ok_or_else(|| CliError::Usage(format!("bad --since {s:?}")))?,
+        ),
         None => None,
     };
-    let who = args.who.as_deref().unwrap_or("").trim_start_matches('@');
-    let action = args.action.as_deref().unwrap_or("");
-    let mut shown: Vec<&AuditEvent> = events
-        .iter()
-        .filter(|e| {
-            if let (Some(cut), Ok(t)) = (cutoff, DateTime::parse_from_rfc3339(&e.ts))
-                && t.with_timezone(&Utc) < cut
-            {
-                return false;
-            }
-            if !action.is_empty() && e.action != action {
-                return false;
-            }
-            who.is_empty() || e.handle.contains(who) || e.did == who
-        })
-        .collect();
+    let filter = AuditFilter {
+        since: cutoff,
+        action: args.action.clone().unwrap_or_default(),
+        who: args.who.clone().unwrap_or_default(),
+    };
+    let mut shown: Vec<&AuditEvent> = events.iter().filter(|e| filter.matches(e)).collect();
     if args.n > 0 && shown.len() > args.n as usize {
         shown = shown.split_off(shown.len() - args.n as usize);
     }
@@ -202,12 +176,7 @@ impl Ctx<'_> {
         as_json: bool,
     ) -> Result<(), CliError> {
         let list = self.app.followers(since, all, backlog).await?;
-        let dids: Vec<String> = list.iter().map(|f| f.did.clone()).collect();
-        let profiles = self.app.client.get_profiles(&dids).await?;
-        let by_did: std::collections::HashMap<&str, &Profile> =
-            profiles.iter().map(|p| (p.did.as_str(), p)).collect();
-        for f in &list {
-            let p = by_did.get(f.did.as_str()).copied().unwrap_or(f);
+        for p in &crate::app::enrich(&self.app.client, list).await? {
             let status = match self.app.state.decision(&p.did) {
                 "" => "new",
                 d => d,

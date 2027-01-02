@@ -2,12 +2,12 @@
 //! Field names, order and omission rules follow Go's `AuditEvent` (`omitempty` fields are
 //! left out; `source` and `ok` are always written).
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::bsky::nz;
@@ -143,28 +143,235 @@ pub fn read_audit(path: &Path) -> Result<Vec<AuditEvent>, String> {
     for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
         let n = i + 1;
         let fail = |e: &dyn std::fmt::Display| format!("{} line {n}: {e}", path.display());
-        if line.len() > 1 << 20 {
+        if line.len() > MAX_LINE {
             return Err(fail(&"bufio.Scanner: token too long"));
         }
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        // Go accepts `null` (a zero event); arrays and scalars are errors, though serde
-        // would happily read an array into a struct.
-        let v: serde_json::Value = serde_json::from_slice(line).map_err(|e| fail(&e))?;
-        match v {
-            serde_json::Value::Null => out.push(AuditEvent::default()),
-            serde_json::Value::Object(_) => {
-                out.push(serde_json::from_value(v).map_err(|e| fail(&e))?)
-            }
-            _ => {
-                return Err(fail(
-                    &"json: cannot unmarshal into Go value of type store.AuditEvent",
-                ));
-            }
-        }
+        out.extend(parse_line(line).map_err(|e| fail(&e))?);
     }
     Ok(out)
+}
+
+const MAX_LINE: usize = 1 << 20;
+
+/// One line of the log; `None` for a blank one.
+fn parse_line(line: &[u8]) -> Result<Option<AuditEvent>, String> {
+    if line.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    // Go accepts `null` (a zero event); arrays and scalars are errors, though serde
+    // would happily read an array into a struct.
+    let v: serde_json::Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+    match v {
+        serde_json::Value::Null => Ok(Some(AuditEvent::default())),
+        serde_json::Value::Object(_) => serde_json::from_value(v)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        _ => Err("json: cannot unmarshal into Go value of type store.AuditEvent".into()),
+    }
+}
+
+/// The `rsbsky log` filters. Empty fields match everything.
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// Drops events older than this. One with an unreadable `ts` is kept.
+    pub since: Option<DateTime<Utc>>,
+    pub action: String,
+    /// Part of a handle, or a whole DID; a leading `@` is ignored.
+    pub who: String,
+}
+
+impl AuditFilter {
+    pub fn matches(&self, e: &AuditEvent) -> bool {
+        if let (Some(cut), Ok(t)) = (self.since, DateTime::parse_from_rfc3339(&e.ts))
+            && t.with_timezone(&Utc) < cut
+        {
+            return false;
+        }
+        if !self.action.is_empty() && e.action != self.action {
+            return false;
+        }
+        let who = self.who.trim_start_matches('@');
+        who.is_empty() || e.handle.contains(who) || e.did == who
+    }
+}
+
+/// The fields of an event that may leave the machine: everything but the free-form
+/// `detail` and `error`, which can hold text chosen by a PDS.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AuditView {
+    pub ts: String,
+    pub action: String,
+    pub did: String,
+    pub handle: String,
+    pub source: String,
+    pub via: String,
+    pub record: String,
+    pub prev: String,
+    #[serde(rename = "dryRun")]
+    pub dry_run: bool,
+    pub ok: bool,
+    pub snapshot: Option<Snapshot>,
+}
+
+impl From<AuditEvent> for AuditView {
+    fn from(e: AuditEvent) -> Self {
+        AuditView {
+            ts: e.ts,
+            action: e.action,
+            did: e.did,
+            handle: e.handle,
+            source: e.source,
+            via: e.via,
+            record: e.record,
+            prev: e.prev,
+            dry_run: e.dry_run,
+            ok: e.ok,
+            snapshot: e.snapshot,
+        }
+    }
+}
+
+/// Matching events, newest first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AuditPage {
+    pub events: Vec<AuditView>,
+    /// Where older events continue; `None` once the start of the file has been read.
+    pub next_cursor: Option<String>,
+}
+
+/// Messages are fixed: none carries the path or any of the file's contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuditReadError {
+    #[error("invalid audit cursor")]
+    InvalidCursor,
+    #[error("the audit cursor no longer matches the log")]
+    StaleCursor,
+    #[error("the audit log contains a line that is too long")]
+    LineTooLong,
+    #[error("the audit log contains an invalid line")]
+    InvalidLine,
+    #[error("the audit log could not be read")]
+    Unreadable,
+}
+
+impl From<std::io::Error> for AuditReadError {
+    fn from(_: std::io::Error) -> Self {
+        AuditReadError::Unreadable
+    }
+}
+
+/// The most of the log one [`read_audit_page`] call scans.
+const SCAN_WINDOW: u64 = 2 << 20;
+/// How much of the log before a cursor is fingerprinted to notice a replaced file.
+const FINGERPRINT: u64 = 64;
+
+/// Reads backward from `cursor` (or the end of the file), returning up to `limit` matches.
+/// A page can be empty and still have a cursor. Appends never move a cursor.
+pub fn read_audit_page(
+    path: &Path,
+    cursor: Option<&str>,
+    limit: usize,
+    filter: &AuditFilter,
+) -> Result<AuditPage, AuditReadError> {
+    let from = cursor.map(parse_cursor).transpose()?;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match from {
+                Some(_) => Err(AuditReadError::StaleCursor),
+                None => Ok(AuditPage::default()),
+            };
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let len = file.metadata()?.len();
+    let end = match from {
+        Some((offset, print)) => {
+            if offset > len
+                || read_range(&mut file, offset - 1, offset)? != b"\n"
+                || fingerprint(&mut file, offset)? != print
+            {
+                return Err(AuditReadError::StaleCursor);
+            }
+            offset
+        }
+        None => len,
+    };
+
+    let start = end.saturating_sub(SCAN_WINDOW);
+    let buf = read_range(&mut file, start, end)?;
+    // Only whole lines: skip a head cut off by the window...
+    let head = if start == 0 {
+        0
+    } else {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => i + 1,
+            None => return Err(AuditReadError::LineTooLong),
+        }
+    };
+    // ...and a tail that is still being appended.
+    let mut stop = match buf.iter().rposition(|b| *b == b'\n') {
+        Some(i) if i >= head => i + 1,
+        _ if start == 0 => 0,
+        _ => return Err(AuditReadError::LineTooLong),
+    };
+
+    let mut events = Vec::new();
+    while stop > head && events.len() < limit.max(1) {
+        let body = &buf[head..stop - 1];
+        let begin = head + body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let line = &buf[begin..stop - 1];
+        if line.len() > MAX_LINE {
+            return Err(AuditReadError::LineTooLong);
+        }
+        if let Some(e) = parse_line(line).map_err(|_| AuditReadError::InvalidLine)?
+            && filter.matches(&e)
+        {
+            events.push(AuditView::from(e));
+        }
+        stop = begin;
+    }
+
+    let offset = start + stop as u64;
+    let next_cursor = if offset == 0 {
+        None
+    } else {
+        Some(format!("{offset}.{:016x}", fingerprint(&mut file, offset)?))
+    };
+    Ok(AuditPage {
+        events,
+        next_cursor,
+    })
+}
+
+fn parse_cursor(s: &str) -> Result<(u64, u64), AuditReadError> {
+    s.split_once('.')
+        .and_then(|(offset, print)| {
+            Some((offset.parse().ok()?, u64::from_str_radix(print, 16).ok()?))
+        })
+        .filter(|(offset, _)| *offset > 0)
+        .ok_or(AuditReadError::InvalidCursor)
+}
+
+fn read_range(file: &mut std::fs::File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0; (end - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// FNV-1a of the file's first bytes and of those just before `offset`, both of which an
+/// append leaves alone.
+fn fingerprint(file: &mut std::fs::File, offset: u64) -> std::io::Result<u64> {
+    let mut bytes = read_range(file, 0, offset.min(FINGERPRINT))?;
+    bytes.extend(read_range(
+        file,
+        offset.saturating_sub(FINGERPRINT),
+        offset,
+    )?);
+    Ok(bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+    }))
 }
 
 /// Go's `json.Marshal` escapes these characters even though JSON does not require it.
@@ -324,5 +531,146 @@ mod tests {
                 0o700
             );
         }
+    }
+
+    fn event(n: usize, action: &str) -> String {
+        format!(
+            "{{\"ts\":\"2026-01-01T00:00:00Z\",\"action\":\"{action}\",\"handle\":\"u{n}.test\",\
+             \"detail\":\"SECRET\",\"error\":\"SECRET\"}}\n"
+        )
+    }
+
+    fn handles(page: &AuditPage) -> Vec<&str> {
+        page.events.iter().map(|e| e.handle.as_str()).collect()
+    }
+
+    #[test]
+    fn pages_backward_and_appends_do_not_move_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let all = AuditFilter::default();
+        assert_eq!(
+            read_audit_page(&path, None, 2, &all).unwrap(),
+            AuditPage::default()
+        );
+        let mut text: String = (0..5).map(|n| event(n, "block")).collect();
+        text.push_str("\n{\"half");
+        std::fs::write(&path, &text).unwrap();
+
+        let first = read_audit_page(&path, None, 2, &all).unwrap();
+        assert_eq!(handles(&first), ["u4.test", "u3.test"], "newest first");
+        assert!(
+            !serde_json::to_string(&first.events)
+                .unwrap()
+                .contains("SECRET")
+        );
+        let cursor = first.next_cursor.unwrap();
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(format!("\":1}}\n{}", event(9, "block")).as_bytes())
+            .unwrap();
+        let second = read_audit_page(&path, Some(&cursor), 2, &all).unwrap();
+        assert_eq!(handles(&second), ["u2.test", "u1.test"]);
+        let last = read_audit_page(&path, second.next_cursor.as_deref(), 2, &all).unwrap();
+        assert_eq!(handles(&last), ["u0.test"]);
+        assert_eq!(last.next_cursor, None);
+    }
+
+    #[test]
+    fn rejects_bad_and_stale_cursors_and_bad_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let all = AuditFilter::default();
+        std::fs::write(&path, event(1, "a") + &event(2, "a")).unwrap();
+        let cursor = read_audit_page(&path, None, 1, &all)
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        for bad in ["", "x", "12", "0.0", "-1.ff", "5.zz"] {
+            assert_eq!(
+                read_audit_page(&path, Some(bad), 1, &all),
+                Err(AuditReadError::InvalidCursor),
+                "{bad:?}"
+            );
+        }
+        let stale = Err(AuditReadError::StaleCursor);
+        std::fs::write(&path, event(7, "a") + &event(8, "a")).unwrap();
+        assert_eq!(read_audit_page(&path, Some(&cursor), 1, &all), stale);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(read_audit_page(&path, Some(&cursor), 1, &all), stale);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_audit_page(&path, Some(&cursor), 1, &all), stale);
+
+        std::fs::write(&path, "[]\n").unwrap();
+        assert_eq!(
+            read_audit_page(&path, None, 1, &all),
+            Err(AuditReadError::InvalidLine)
+        );
+        std::fs::write(&path, "x".repeat(MAX_LINE + 1) + "\n").unwrap();
+        assert_eq!(
+            read_audit_page(&path, None, 1, &all),
+            Err(AuditReadError::LineTooLong)
+        );
+        std::fs::write(&path, "x".repeat(SCAN_WINDOW as usize + 5) + "\n").unwrap();
+        assert_eq!(
+            read_audit_page(&path, None, 1, &all),
+            Err(AuditReadError::LineTooLong)
+        );
+    }
+
+    #[test]
+    fn a_window_without_matches_still_continues_and_reaches_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut text = event(0, "keep");
+        let mut n = 1;
+        while text.len() < SCAN_WINDOW as usize * 3 / 2 {
+            text.push_str(&event(n, "block"));
+            n += 1;
+        }
+        std::fs::write(&path, &text).unwrap();
+        let keep = AuditFilter {
+            action: "keep".into(),
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut found = Vec::new();
+        let mut calls = 0;
+        loop {
+            let page = read_audit_page(&path, cursor.as_deref(), 10, &keep).unwrap();
+            calls += 1;
+            found.extend(page.events.into_iter().map(|e| e.handle));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+            assert!(found.is_empty() && calls < 10);
+        }
+        assert_eq!((found, calls), (vec!["u0.test".to_string()], 2));
+    }
+
+    #[test]
+    fn filter_matches_like_rsbsky_log() {
+        let e = AuditEvent {
+            ts: "2026-01-02T00:00:00Z".into(),
+            action: "block".into(),
+            handle: "alice.test".into(),
+            did: "did:a".into(),
+            ..Default::default()
+        };
+        let f = |since: Option<&str>, action: &str, who: &str| AuditFilter {
+            since: since.map(|s| s.parse().unwrap()),
+            action: action.into(),
+            who: who.into(),
+        };
+        assert!(f(None, "", "").matches(&e));
+        assert!(f(Some("2026-01-01T00:00:00Z"), "block", "@alice").matches(&e));
+        assert!(f(None, "", "did:a").matches(&e));
+        assert!(!f(Some("2026-01-03T00:00:00Z"), "", "").matches(&e));
+        assert!(!f(None, "keep", "").matches(&e));
+        assert!(!f(None, "", "did:").matches(&e));
     }
 }

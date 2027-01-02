@@ -136,6 +136,9 @@ The TUI says `rsbsky` where Go says `bskyban`, and shows the short build commit 
 ## Status messages & motion
 Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Newly inserted posts highlight and fade over 1 second by default (Go kept this behind `--fancy` at 2 seconds). `--fancy` / `BSKYBAN_FANCY` have been removed and replaced by `--boring` / `BSKYBAN_BORING=1` (and `config.json`'s `boring` key), which disables fancy highlights and animations. Setting `BSKYBAN_MOTION=0` also turns off UI animations: status messages clear after 3 seconds without dimming, and the new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `--boring`, `BSKYBAN_MOTION=0`, and `NO_COLOR`).
 
+## Errors and `--since`
+Unlike Go, an unrecognised XRPC error code is recorded in telemetry as `other` rather than as the server sent it (the message printed to you is unchanged), and a `--since` too large to subtract from the current time is a usage error.
+
 ## Footer hints & `?` help overlay
 Unlike Go, each main view shows a short footer that fits one row at 80 columns and ends with `? help`. Pressing `?` opens a plain centered overlay listing every key grouped by function; any key closes it without acting (`Ctrl+C` closes and quits), and `?` types normally in the composer. Save-retry, link-picker, and composer hints remain visible in full.
 

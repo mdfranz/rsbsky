@@ -7,12 +7,85 @@ use tracing::Instrument;
 
 use crate::termtext::sanitize;
 
+/// The PDS error codes we tell apart. Anything else is [`ErrorCode::Other`], so that text
+/// chosen by the server never reaches telemetry or a tool error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    ExpiredToken,
+    InvalidToken,
+    AuthenticationRequired,
+    AuthFactorTokenRequired,
+    AccountTakedown,
+    RateLimitExceeded,
+    InvalidRequest,
+    InvalidSwap,
+    RecordNotFound,
+    NotFound,
+    BlockedActor,
+    BlockedByActor,
+    InternalServerError,
+    UpstreamFailure,
+    Other,
+}
+
+impl ErrorCode {
+    const KNOWN: [ErrorCode; 14] = [
+        ErrorCode::ExpiredToken,
+        ErrorCode::InvalidToken,
+        ErrorCode::AuthenticationRequired,
+        ErrorCode::AuthFactorTokenRequired,
+        ErrorCode::AccountTakedown,
+        ErrorCode::RateLimitExceeded,
+        ErrorCode::InvalidRequest,
+        ErrorCode::InvalidSwap,
+        ErrorCode::RecordNotFound,
+        ErrorCode::NotFound,
+        ErrorCode::BlockedActor,
+        ErrorCode::BlockedByActor,
+        ErrorCode::InternalServerError,
+        ErrorCode::UpstreamFailure,
+    ];
+
+    fn parse(s: &str) -> ErrorCode {
+        Self::KNOWN
+            .into_iter()
+            .find(|c| c.as_str() == s)
+            .unwrap_or(ErrorCode::Other)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::ExpiredToken => "ExpiredToken",
+            ErrorCode::InvalidToken => "InvalidToken",
+            ErrorCode::AuthenticationRequired => "AuthenticationRequired",
+            ErrorCode::AuthFactorTokenRequired => "AuthFactorTokenRequired",
+            ErrorCode::AccountTakedown => "AccountTakedown",
+            ErrorCode::RateLimitExceeded => "RateLimitExceeded",
+            ErrorCode::InvalidRequest => "InvalidRequest",
+            ErrorCode::InvalidSwap => "InvalidSwap",
+            ErrorCode::RecordNotFound => "RecordNotFound",
+            ErrorCode::NotFound => "NotFound",
+            ErrorCode::BlockedActor => "BlockedActor",
+            ErrorCode::BlockedByActor => "BlockedByActor",
+            ErrorCode::InternalServerError => "InternalServerError",
+            ErrorCode::UpstreamFailure => "UpstreamFailure",
+            ErrorCode::Other => "other",
+        }
+    }
+}
+
 /// Errors from talking to the PDS. `Display` matches Go: `nsid: message (error)`.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
-    /// The server answered with a non-200 status.
+    /// A request that could not be made or answered as asked.
     #[error("{0}")]
     Api(String),
+    /// The server answered with a non-200 status.
+    #[error("{message}")]
+    Status { code: ErrorCode, message: String },
+    /// A paged read was handed back a cursor it had already followed.
+    #[error("the server repeated a pagination cursor")]
+    RepeatedCursor,
     #[error("{0}")]
     Transport(String),
     #[error("{0}")]
@@ -23,6 +96,7 @@ pub struct Client {
     base: String,
     http: reqwest::Client,
     jwt: String,
+    refresh_jwt: String,
     pub did: String,
     /// Your handle as the server reports it.
     pub handle: String,
@@ -38,6 +112,7 @@ impl Client {
             base: base.trim_end_matches('/').to_string(),
             http,
             jwt: String::new(),
+            refresh_jwt: String::new(),
             did: String::new(),
             handle: String::new(),
         }
@@ -104,14 +179,16 @@ impl Client {
             };
             let (err, msg) = (field("error"), field("message"));
             span.record("outcome", "api_error");
+            let code = ErrorCode::parse(&err);
             if !err.is_empty() {
-                span.record("error.code", sanitize(&err).as_str());
+                span.record("error.code", code.as_str());
             }
-            return Err(Error::Api(if err.is_empty() {
+            let message = if err.is_empty() {
                 format!("{nsid}: HTTP {}", status.as_u16())
             } else {
                 format!("{nsid}: {} ({})", sanitize(&msg), sanitize(&err))
-            }));
+            };
+            return Err(Error::Status { code, message });
         }
         span.record("outcome", "ok");
         Ok(data.to_vec())
@@ -152,16 +229,6 @@ impl Client {
     }
 
     pub async fn login(&mut self, identifier: &str, password: &str) -> Result<(), Error> {
-        #[derive(serde::Deserialize, Default)]
-        #[serde(default)]
-        struct Out {
-            #[serde(rename = "accessJwt", deserialize_with = "super::nz")]
-            access_jwt: String,
-            #[serde(deserialize_with = "super::nz")]
-            did: String,
-            #[serde(deserialize_with = "super::nz")]
-            handle: String,
-        }
         let nsid = "com.atproto.server.createSession";
         let body = serde_json::json!({"identifier": identifier, "password": password});
         let req = self
@@ -170,11 +237,58 @@ impl Client {
             .header("Content-Type", "application/json")
             .body(body.to_string());
         let data = self.send(nsid, req).await?;
-        let out: Out = serde_json::from_slice(&data).map_err(|e| Error::Decode(e.to_string()))?;
+        let out = Tokens::parse(&data)?;
         self.jwt = out.access_jwt;
+        self.refresh_jwt = out.refresh_jwt;
         self.did = out.did;
         self.handle = out.handle;
         Ok(())
+    }
+
+    /// A copy of this client holding the token pair that replaces this one's.
+    pub(crate) async fn refreshed(&self) -> Result<Client, Error> {
+        let nsid = "com.atproto.server.refreshSession";
+        // refreshSession authenticates with the refresh token and takes no body.
+        let bearer = self.with_tokens(self.refresh_jwt.clone(), String::new());
+        let data = bearer
+            .send(nsid, bearer.http.post(bearer.url(nsid, &[])))
+            .await?;
+        let out = Tokens::parse(&data)?;
+        if out.access_jwt.is_empty() || out.refresh_jwt.is_empty() {
+            return Err(Error::Decode(format!("{nsid}: no tokens in the response")));
+        }
+        Ok(self.with_tokens(out.access_jwt, out.refresh_jwt))
+    }
+
+    fn with_tokens(&self, jwt: String, refresh_jwt: String) -> Client {
+        Client {
+            base: self.base.clone(),
+            http: self.http.clone(),
+            jwt,
+            refresh_jwt,
+            did: self.did.clone(),
+            handle: self.handle.clone(),
+        }
+    }
+}
+
+/// What `createSession` and `refreshSession` answer with.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Tokens {
+    #[serde(rename = "accessJwt", deserialize_with = "super::nz")]
+    access_jwt: String,
+    #[serde(rename = "refreshJwt", deserialize_with = "super::nz")]
+    refresh_jwt: String,
+    #[serde(deserialize_with = "super::nz")]
+    did: String,
+    #[serde(deserialize_with = "super::nz")]
+    handle: String,
+}
+
+impl Tokens {
+    fn parse(data: &[u8]) -> Result<Tokens, Error> {
+        serde_json::from_slice(data).map_err(|e| Error::Decode(e.to_string()))
     }
 }
 
