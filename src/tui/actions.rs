@@ -374,6 +374,7 @@ impl FeedApp {
             }
             effects.push(self.audit_effect(self.audit_event(&msg)));
             self.cancel_quit(); // show the failure before allowing another quit
+            effects.extend(self.flush_pending_if_ready(now));
             return effects;
         }
         let saved = if msg.is_unfollow {
@@ -414,7 +415,7 @@ impl FeedApp {
             return effects;
         }
         self.pending = None;
-        if msg.is_unfollow {
+        let action_status = if msg.is_unfollow {
             self.records.remove(&did);
             self.history.retain(|h| h.profile.did != did);
             for p in self.list.iter_mut().filter(|p| p.did == did) {
@@ -426,7 +427,7 @@ impl FeedApp {
             if let Some(ProfileSlot::Loaded(p)) = self.profiles.get_mut(&did) {
                 p.viewer.following.clear();
             }
-            self.set_status(format!("unfollowed @{}", e.profile.handle), now);
+            format!("unfollowed @{}", e.profile.handle)
         } else if msg.is_undo {
             self.records.remove(&did);
             if !msg.new_uri.is_empty() {
@@ -446,10 +447,7 @@ impl FeedApp {
             if e.tab == TabId::Candidates && self.active() == TabId::Candidates {
                 self.idx = e.idx;
             }
-            self.set_status(
-                format!("undid {} for @{}", e.decision, e.profile.handle),
-                now,
-            );
+            format!("undid {} for @{}", e.decision, e.profile.handle)
         } else {
             self.records.remove(&did);
             if is_remote(&e.decision) {
@@ -462,18 +460,20 @@ impl FeedApp {
                 self.idx = e.idx + 1;
                 self.scroll = 0;
             }
-            self.set_status(format!("{} @{}", e.decision, e.profile.handle), now);
-        }
+            format!("{} @{}", e.decision, e.profile.handle)
+        };
         self.invalidate_profile(&did);
         self.err = None;
         for ev in self.audit_events(&msg) {
             effects.push(self.audit_effect(ev));
         }
         if self.quitting {
+            self.set_status(action_status, now);
             effects.push(Effect::Quit);
             return effects;
         }
         effects.extend(self.flush_pending_if_ready(now));
+        self.set_status(action_status, now);
         effects.extend(self.prefetch(now));
         effects
     }
@@ -702,5 +702,63 @@ mod tests {
         assert_eq!(evs[0].action, "keep");
         assert!(evs[0].error.contains("getProfile"));
         assert_eq!(evs[0].prev, store::BLOCKED);
+    }
+
+    #[test]
+    fn held_posts_flush_after_apply_act_without_clobbering_status() {
+        use crate::bsky::FeedItem;
+        let now = Now::current();
+        let make_new_post = |rkey: &str| FeedItem {
+            uri: format!("at://did:new/app.bsky.feed.post/{rkey}"),
+            author: Profile {
+                did: "did:new".into(),
+                handle: "new.test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Success preserves decision / unfollow / undo status.
+        for (mut msg, want_status) in [
+            (
+                override_msg(store::KEPT, store::BLOCKED, false, None),
+                "blocked @them.test",
+            ),
+            (
+                ActMsg {
+                    is_unfollow: true,
+                    ..override_msg(store::FOLLOWED, store::FOLLOWED, false, None)
+                },
+                "unfollowed @them.test",
+            ),
+            (
+                ActMsg {
+                    is_undo: true,
+                    ..override_msg(store::KEPT, store::BLOCKED, false, None)
+                },
+                "undid blocked for @them.test",
+            ),
+        ] {
+            let (_dir, mut app) = test_app();
+            app.new_posts.push(make_new_post("n1"));
+            app.busy = true;
+            msg.new_uri = "at://did:me/app.bsky.graph.block/1".into();
+            app.apply_act(msg, now);
+            assert!(app.new_posts.is_empty(), "expected flush for {want_status}");
+            assert_eq!(app.items.len(), 1);
+            assert_eq!(app.status, want_status);
+        }
+
+        // Error also flushes held posts while keeping the error.
+        let (_dir, mut app) = test_app();
+        app.new_posts.push(make_new_post("n_err"));
+        app.busy = true;
+        app.apply_act(
+            override_msg(store::KEPT, store::BLOCKED, false, Some("api boom")),
+            now,
+        );
+        assert!(app.new_posts.is_empty());
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.err.as_deref(), Some("api boom"));
     }
 }

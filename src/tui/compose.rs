@@ -452,7 +452,9 @@ impl FeedApp {
             ev.error = err.clone();
             self.err = Some(err.clone());
             self.cancel_quit();
-            return vec![Effect::Audit(Box::new(ev))];
+            let mut effects = vec![Effect::Audit(Box::new(ev))];
+            effects.extend(self.flush_pending_if_ready(now));
+            return effects;
         }
         let set_like = |x: &mut FeedItem| {
             if x.like.is_empty() && !msg.like.is_empty() {
@@ -479,20 +481,20 @@ impl FeedApp {
         } else if self.motion && self.theme.color {
             self.like_pulses.insert(it.uri.clone(), now.mono);
         }
-        self.set_status(
-            if msg.unlike {
-                "removed your like"
-            } else {
-                "liked"
-            },
-            now,
-        );
+        let status = if msg.unlike {
+            "removed your like"
+        } else {
+            "liked"
+        };
         let mut effects = vec![Effect::Audit(Box::new(ev))];
         if self.quitting {
+            self.set_status(status, now);
             effects.push(Effect::Quit);
-        } else {
-            effects.extend(self.schedule_anim());
+            return effects;
         }
+        effects.extend(self.flush_pending_if_ready(now));
+        self.set_status(status, now);
+        effects.extend(self.schedule_anim());
         effects
     }
 
@@ -543,7 +545,9 @@ impl FeedApp {
             ev.error = err.clone();
             self.err = Some(err.clone());
             self.cancel_quit();
-            return vec![Effect::Audit(Box::new(ev))];
+            let mut effects = vec![Effect::Audit(Box::new(ev))];
+            effects.extend(self.flush_pending_if_ready(now));
+            return effects;
         }
         let removed_before = self
             .items
@@ -566,13 +570,14 @@ impl FeedApp {
         self.list_top = self.list_top.min(self.cur);
         self.scroll = 0;
         self.ensure_visible(now);
-        self.set_status("deleted post", now);
         let mut effects = vec![Effect::Audit(Box::new(ev))];
         if self.quitting {
+            self.set_status("deleted post", now);
             effects.push(Effect::Quit);
             return effects;
         }
         effects.extend(self.flush_pending_if_ready(now));
+        self.set_status("deleted post", now);
         effects.extend(self.prefetch(now));
         effects
     }
@@ -890,6 +895,8 @@ mod tests {
             },
         );
         a.ctxs = Some(ctxs);
+        // Hold new_posts open while verifying that like/unlike updates the held copy too.
+        a.in_post = true;
 
         let eff = a.on_key(key(KeyCode::Char('h')), now);
         assert!(matches!(eff.as_slice(), [Effect::Like(_)]));
@@ -971,7 +978,8 @@ mod tests {
         let eff = a.on_key(key(KeyCode::Char('d')), now);
         assert!(matches!(eff.as_slice(), [Effect::DeletePost(it)] if it.uri == own.uri));
 
-        // Failure keeps the post and audits error.
+        // Failure keeps the post and audits error (keep detail view open so new_posts stays held).
+        a.in_post = true;
         let eff = a.on_msg(
             Msg::Deleted(Box::new(DeletedMsg {
                 item: own.clone(),
@@ -983,7 +991,6 @@ mod tests {
         assert!(!audits(&eff)[0].ok);
 
         // Success removes copies and fresh marker.
-        a.in_post = true;
         let eff = a.on_msg(
             Msg::Deleted(Box::new(DeletedMsg {
                 item: own,
@@ -1004,7 +1011,7 @@ mod tests {
         let (_dir, mut a) = app();
         let now = Now::current();
         a.on_key(key(KeyCode::Char('n')), now);
-        assert!(!a.reading_top());
+        assert!(!a.can_insert_above());
         let eff = a.on_key(key(KeyCode::Char('R')), now); // typed into composer, not refresh!
         assert!(eff.is_empty() && a.input.value == "R");
         a.on_msg(
@@ -1130,5 +1137,117 @@ mod tests {
         let eff = a.on_msg(Msg::Paste(" nope".into()), now);
         assert!(eff.is_empty());
         assert_eq!(a.input.value, "line1 line2 line3");
+    }
+
+    #[test]
+    fn held_posts_flush_after_like_and_delete_without_clobbering_status() {
+        let now = Now::current();
+        let hold_one = |a: &mut FeedApp, rkey: &str| {
+            let eff = a.on_msg(Msg::RefreshTick, now);
+            let id = eff
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Check { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .expect("refresh check effect");
+            a.on_msg(
+                Msg::Check {
+                    id,
+                    manual: false,
+                    result: Ok(CheckOutcome {
+                        items: vec![make_item(rkey, "did:new", "new.test", "arrived")],
+                        gap: false,
+                    }),
+                },
+                now,
+            );
+            assert_eq!(a.new_posts.len(), 1, "post held while busy");
+        };
+
+        // 1. Like success flushes held post and keeps "liked" status.
+        let (_dir, mut a) = app();
+        let it = a.items[0].clone();
+        a.on_key(key(KeyCode::Char('h')), now);
+        hold_one(&mut a, "n_like");
+        a.apply_liked(
+            LikedMsg {
+                item: it.clone(),
+                like: "at://did:me/app.bsky.feed.like/1".into(),
+                unlike: false,
+                err: None,
+            },
+            now,
+        );
+        assert!(a.new_posts.is_empty(), "held post flushed after like");
+        assert_eq!(a.items.len(), 3);
+        assert_eq!(a.status, "liked");
+
+        // 2. Unlike success flushes held post and keeps "removed your like" status.
+        a.on_key(key(KeyCode::Char('h')), now);
+        hold_one(&mut a, "n_unlike");
+        let liked = a.items[1].clone();
+        a.apply_liked(
+            LikedMsg {
+                item: liked,
+                like: String::new(),
+                unlike: true,
+                err: None,
+            },
+            now,
+        );
+        assert!(a.new_posts.is_empty(), "held post flushed after unlike");
+        assert_eq!(a.items.len(), 4);
+        assert_eq!(a.status, "removed your like");
+
+        // 3. Like error flushes held post while keeping error.
+        a.on_key(key(KeyCode::Char('h')), now);
+        hold_one(&mut a, "n_like_err");
+        a.apply_liked(
+            LikedMsg {
+                item: it,
+                like: String::new(),
+                unlike: false,
+                err: Some("boom".into()),
+            },
+            now,
+        );
+        assert!(a.new_posts.is_empty(), "held post flushed after like error");
+        assert_eq!(a.err.as_deref(), Some("boom"));
+
+        // 4. Delete success flushes held post and keeps "deleted post" status.
+        let (_dir, mut a) = app();
+        a.cur = 1;
+        a.on_key(key(KeyCode::Char('d')), now);
+        a.on_key(key(KeyCode::Char('d')), now);
+        assert!(a.busy);
+        hold_one(&mut a, "n_del");
+        let own = a.items[1].clone();
+        a.apply_deleted(
+            DeletedMsg {
+                item: own.clone(),
+                err: None,
+            },
+            now,
+        );
+        assert!(a.new_posts.is_empty(), "held post flushed after delete");
+        assert_eq!(a.items.len(), 2); // 2 - 1 deleted + 1 inserted
+        assert_eq!(a.status, "deleted post");
+
+        // 5. Delete error flushes held post while keeping error.
+        a.busy = true;
+        hold_one(&mut a, "n_del_err");
+        a.apply_deleted(
+            DeletedMsg {
+                item: own,
+                err: Some("delete failed".into()),
+            },
+            now,
+        );
+        assert!(
+            a.new_posts.is_empty(),
+            "held post flushed after delete error"
+        );
+        assert_eq!(a.err.as_deref(), Some("delete failed"));
     }
 }

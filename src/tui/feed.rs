@@ -857,18 +857,6 @@ impl FeedApp {
         Vec::new()
     }
 
-    /// The reader is on the first post of Following with nothing open or being written, so
-    /// new posts can be added without moving anything they read.
-    pub fn reading_top(&self) -> bool {
-        self.active() == TabId::Following
-            && self.cur == 0
-            && self.list_top == 0
-            && !self.show_help
-            && !self.in_post
-            && !self.composing
-            && !self.busy
-    }
-
     /// The currently selected post (the reposted post on the Reposts tab, or the highlighted
     /// timeline item on Following).
     pub fn selected(&self) -> Option<FeedItem> {
@@ -3953,7 +3941,7 @@ mod tests {
         assert!(a.status.is_empty() && a.err.is_none());
         assert_eq!(fetches(&eff), ["did:c0", "did:c1"]);
         assert_eq!(a.subject().unwrap().did, "did:c0");
-        assert!(!a.reading_top(), "not on Following");
+        assert!(!a.can_insert_above(), "not on Following");
 
         // Switching back to Following preserves cur and returns to timeline.
         a.on_key(key(KeyCode::Tab), now);
@@ -4209,7 +4197,7 @@ mod tests {
         assert_eq!(a.title, "review");
         assert_eq!(a.cand_label, "New followers");
         assert!(!a.has_timeline);
-        assert!(!a.reading_top());
+        assert!(!a.can_insert_above());
         assert_eq!(a.start(), [Effect::LoadCandidates]);
 
         a.on_msg(
@@ -4397,7 +4385,10 @@ mod tests {
         assert!(!a.show_help);
         assert!(a.on_key(key(KeyCode::Char('?')), now).is_empty());
         assert!(a.show_help);
-        assert!(!a.reading_top(), "help overlay holds background refresh");
+        assert!(
+            !a.can_insert_above(),
+            "help overlay holds background refresh"
+        );
 
         // Any key closes help without acting.
         for close_key in [
