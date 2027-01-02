@@ -137,6 +137,9 @@ fn configure() -> Result<logfire::Logfire, logfire::ConfigureError> {
         // connection-level events (hostnames, IP addresses, ports). Our spans are INFO; RUST_LOG
         // still overrides this for anyone who wants to debug.
         .with_default_level_filter(tracing::level_filters::LevelFilter::INFO)
+        // Panic payloads and backtraces can carry handles, post text, or local paths; never
+        // ship them to Logfire.
+        .with_install_panic_handler(false)
         .with_console(None); // a full-screen TUI must never share the terminal with log output
     if std::env::var_os("LOGFIRE_SERVICE_NAME").is_none() {
         b = b.with_service_name("rsbsky");

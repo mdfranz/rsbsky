@@ -46,12 +46,13 @@ async fn drop_guard_flushes_spans_on_panic_and_bounds_stalled_collector() {
 
     const WORKER_ENV: &str = "RSBSKY_TELEMETRY_DROP_TEST_WORKER";
     const TOKEN: &str = "pylf_v1_us_DROPGUARDTEST0123456789";
+    const PANIC_MARKER: &str = "SECRET_PANIC_PAYLOAD_DO_NOT_EXPORT";
 
     if std::env::var_os(WORKER_ENV).is_some() {
         let _telemetry = rsbsky::telemetry::Telemetry::init();
         let span = tracing::info_span!("panic_drop_guard", logfire.msg = "panic drop guard test");
         let _entered = span.enter();
-        panic!("simulated panic to verify Drop flush");
+        panic!("simulated panic: {PANIC_MARKER}");
     }
 
     let exe = std::env::current_exe().expect("current_exe");
@@ -85,6 +86,11 @@ async fn drop_guard_flushes_spans_on_panic_and_bounds_stalled_collector() {
     );
 
     let reqs = server.received_requests().await.expect("received_requests");
+    assert!(
+        reqs.iter().all(|r| !r.url.path().ends_with("/v1/logs")),
+        "panic handler must be disabled so no /v1/logs export is sent; got {:?}",
+        reqs.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+    );
     let trace_reqs: Vec<_> = reqs
         .iter()
         .filter(|r| r.url.path().ends_with("/v1/traces"))
@@ -98,26 +104,42 @@ async fn drop_guard_flushes_spans_on_panic_and_bounds_stalled_collector() {
         trace_reqs.iter().any(|r| !r.body.is_empty()),
         "expected non-empty trace export body"
     );
-    let has_plain_name = trace_reqs.iter().any(|r| {
+    let decode_body = |r: &wiremock::Request| -> Option<Vec<u8>> {
         let gzip = r
             .headers
             .get("content-encoding")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
-        !gzip
-            && r.body
-                .windows(b"panic_drop_guard".len())
-                .any(|w| w == b"panic_drop_guard")
-    });
-    let all_gzip = trace_reqs.iter().all(|r| {
-        r.headers
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("gzip"))
-    });
+        if !gzip {
+            return Some(r.body.clone());
+        }
+        use std::io::Write;
+        let mut child = Command::new("gzip")
+            .arg("-dc")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(&r.body).ok()?;
+        let out = child.wait_with_output().ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let decoded: Vec<Vec<u8>> = reqs.iter().filter_map(decode_body).collect();
     assert!(
-        has_plain_name || all_gzip,
-        "expected uncompressed export to contain panic_drop_guard span name"
+        !decoded.is_empty(),
+        "expected at least one decodable export body"
+    );
+    assert!(
+        decoded.iter().any(|b| b
+            .windows(b"panic_drop_guard".len())
+            .any(|w| w == b"panic_drop_guard")),
+        "expected exported trace body to contain panic_drop_guard span name"
+    );
+    assert!(
+        decoded.iter().all(|b| !b
+            .windows(PANIC_MARKER.len())
+            .any(|w| w == PANIC_MARKER.as_bytes())),
+        "panic marker must never be exported"
     );
 
     // 2. Stalled collector that accepts TCP connections and never replies must not hang unwind.
