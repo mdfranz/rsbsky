@@ -265,3 +265,20 @@ fn since_cutoffs_are_checked() {
         assert!(app::parse_since_cutoff(bad, now).is_err(), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn an_invalid_token_on_the_retry_makes_the_next_call_log_in() {
+    let server = MockServer::start().await;
+    on(&server, "POST", LOGIN, tokens(1), 1).await;
+    on(&server, "POST", REFRESH, tokens(2), 1).await;
+    timeline(&server, "access1", fail("ExpiredToken"), 1).await;
+    timeline(&server, "access2", fail("InvalidToken"), 1).await;
+    let s = session(&server);
+    let err = read(&s, soon()).await.unwrap_err();
+    assert!(matches!(err, SessionError::Request(_)), "{err:?}");
+
+    server.reset().await;
+    on(&server, "POST", LOGIN, tokens(3), 1).await;
+    timeline(&server, "access3", ok(json!({"feed": []})), 1).await;
+    read(&s, soon()).await.unwrap();
+}

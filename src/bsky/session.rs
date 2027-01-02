@@ -87,20 +87,16 @@ impl Session {
         Fut: Future<Output = Result<T, Error>>,
     {
         timeout_at(deadline, async {
-            let client = self.client().await?;
-            match op(client.clone()).await {
-                Err(e) if code_of(&e) == Some(ErrorCode::ExpiredToken) => {
-                    let client = self.replace(&client).await?;
-                    op(client).await.map_err(SessionError::Request)
-                }
-                Err(e) => {
-                    if code_of(&e) == Some(ErrorCode::InvalidToken) {
-                        self.forget(&client); // the next call logs in again
-                    }
-                    Err(SessionError::Request(e))
-                }
-                Ok(v) => Ok(v),
+            let mut client = self.client().await?;
+            let mut result = op(client.clone()).await;
+            if result.as_ref().err().and_then(code_of) == Some(ErrorCode::ExpiredToken) {
+                client = self.replace(&client).await?;
+                result = op(client.clone()).await;
             }
+            if result.as_ref().err().and_then(code_of) == Some(ErrorCode::InvalidToken) {
+                self.forget(&client); // the next call logs in again
+            }
+            result.map_err(SessionError::Request)
         })
         .await
         .unwrap_or(Err(SessionError::Deadline))
