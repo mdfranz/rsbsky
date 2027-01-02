@@ -408,8 +408,10 @@ impl Cli {
 
 /// Entry point: returns the process exit status.
 ///
-/// Telemetry (if `LOGFIRE_TOKEN` is set) is started here and flushed before returning,
-/// because `main` ends the process with `std::process::exit`, which skips destructors.
+/// Telemetry (if `LOGFIRE_TOKEN` is set) is initialized before the `command` span so that
+/// panics close the span first during stack unwind and flush via [`Telemetry`]'s bounded
+/// `Drop` guard. On normal return, [`Telemetry::shutdown`] flushes explicitly because `main`
+/// ends the process with `std::process::exit`, which skips destructors.
 pub async fn real_main() -> i32 {
     let cli = Cli::parse();
     let telemetry = Telemetry::init();
