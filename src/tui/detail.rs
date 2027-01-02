@@ -133,12 +133,12 @@ impl FeedApp {
             self.body(&mut lines, p.text.trim(), w, None, "");
         }
         for a in &p.attach {
-            self.body(&mut lines, a, w, Some(dim), "");
+            self.body(&mut lines, a, w, Some(self.theme.attach_style()), "");
         }
         if let Some(c) = &p.link {
             let label = c.label(&p.text);
             if !label.is_empty() {
-                self.body(&mut lines, &label, w, Some(dim), "");
+                self.body(&mut lines, &label, w, Some(self.theme.attach_style()), "");
             }
         }
         if !p.quote.is_empty() {
@@ -290,10 +290,19 @@ impl FeedApp {
                 lines.push(PLine::text("(no posts)", self.theme.dim_style()));
             }
             Some(super::feed::PostsSlot::Loaded(pp)) => {
+                let mut first = true;
                 for post in pp {
                     if post.created_at == cur.created_at && post.text == cur.text {
                         continue;
                     }
+                    if !first {
+                        lines.push(PLine::text(
+                            "─".repeat((cw - 1).max(1) as usize),
+                            self.theme.dim_style(),
+                        ));
+                        lines.push(PLine::blank());
+                    }
+                    first = false;
                     lines.extend(self.render_post_cached(post, cw, false, now));
                 }
             }

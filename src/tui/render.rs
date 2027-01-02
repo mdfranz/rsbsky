@@ -53,6 +53,28 @@ struct Row {
     selected: bool,
 }
 
+pub(super) struct HeaderTag {
+    text: String,
+    style: Style,
+    context: bool,
+    written: bool,
+    heart: bool,
+}
+
+pub(super) struct HeaderLayout {
+    pub age: String,
+    pub gw: usize,
+    pub gutter: &'static str,
+    pub name_part: String,
+    pub handle_part: String,
+    pub line1_tags: Vec<HeaderTag>,
+    pub ctx_tags: Vec<HeaderTag>,
+    pub split_ctx: bool,
+    pub like_pulse: Option<ratatui::style::Color>,
+    pub fresh: bool,
+    pub fresh_style: Style,
+}
+
 fn span(text: impl Into<String>, style: Style) -> Span<'static> {
     Span::styled(text.into(), style)
 }
@@ -61,9 +83,11 @@ fn pad(s: &str, n: usize) -> String {
     format!("{s}{}", " ".repeat(n.saturating_sub(width(s))))
 }
 
+const APP_TITLE: &str = "🦀 rsbsky 🦋";
+
 impl FeedApp {
-    /// Renders timeline item `i` at width `w`: header, text, quote, blank separator.
-    fn item_rows(&self, i: usize, w: i64, now: Now) -> Vec<Row> {
+    /// Computes the list-view header layout for item `i` at width `w`.
+    pub(super) fn header_layout(&self, i: usize, w: i64, now: Now) -> HeaderLayout {
         let th = &self.theme;
         let it = &self.items[i];
         let mut age = age_of(&it.post.created_at, now);
@@ -81,38 +105,53 @@ impl FeedApp {
         let who = format!("{} (@{})", name, it.author.handle);
 
         let heading_plain = th.heading_style().remove_modifier(Modifier::BOLD);
-        let mut tags: Vec<(String, Style)> = Vec::new();
-        let mut written_idx = None;
+        let mut tags: Vec<HeaderTag> = Vec::new();
         if !it.by.is_empty() {
-            tags.push((format!("↻ reposted by @{}", it.by), th.accent_style()));
+            tags.push(HeaderTag {
+                text: format!("↻ reposted by @{}", it.by),
+                style: th.accent_style(),
+                context: true,
+                written: false,
+                heart: false,
+            });
             let posted = age_of(&it.post.created_at, now);
             if !it.reposted_at.is_empty() && posted != age {
-                written_idx = Some(tags.len());
-                tags.push((
-                    format!("· written {posted} ago"),
-                    heading_plain.add_modifier(Modifier::ITALIC),
-                ));
+                tags.push(HeaderTag {
+                    text: format!("· written {posted} ago"),
+                    style: heading_plain.add_modifier(Modifier::ITALIC),
+                    context: true,
+                    written: true,
+                    heart: false,
+                });
             }
         }
         if it.post.reply {
-            if it.post.parent_handle.is_empty() {
-                tags.push(("reply".into(), th.dim_style()));
+            let text = if it.post.parent_handle.is_empty() {
+                "reply".into()
             } else {
-                tags.push((
-                    format!("↳ replying to @{}", it.post.parent_handle),
-                    th.dim_style(),
-                ));
-            }
+                format!("↳ replying to @{}", it.post.parent_handle)
+            };
+            tags.push(HeaderTag {
+                text,
+                style: th.dim_style(),
+                context: true,
+                written: false,
+                heart: false,
+            });
         }
         let like_pulse = self.like_pulse_color(&it.uri, now);
-        let mut heart_idx = None;
         if !it.like.is_empty() {
-            heart_idx = Some(tags.len());
             let heart_style = like_pulse.map_or_else(
                 || th.err_style(),
                 |c| Style::new().fg(c).add_modifier(Modifier::BOLD),
             );
-            tags.push(("♥".into(), heart_style));
+            tags.push(HeaderTag {
+                text: "♥".into(),
+                style: heart_style,
+                context: false,
+                written: false,
+                heart: true,
+            });
         }
         let key = it.key();
         let fresh = self.is_fresh(&key, now);
@@ -121,33 +160,122 @@ impl FeedApp {
                 .map_or_else(Style::new, |c| Style::new().fg(c)),
         );
         if fresh {
-            tags.push(("new".into(), fresh_style));
+            tags.push(HeaderTag {
+                text: "new".into(),
+                style: fresh_style,
+                context: false,
+                written: false,
+                heart: false,
+            });
         }
         if let Some((text, style)) = self.decision_tag(&it.author.did, th) {
-            tags.push((text.into(), style));
+            tags.push(HeaderTag {
+                text: text.into(),
+                style,
+                context: false,
+                written: false,
+                heart: false,
+            });
         }
-        let tail_plain = tags
-            .iter()
-            .map(|t| t.0.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let who_room =
-            (w - (2 + gw as i64 + 5 + 1 + 1 + width(&tail_plain) as i64)).max(10) as usize;
+        let join_width = |items: &[&HeaderTag]| -> usize {
+            items
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| usize::from(idx > 0) + width(&t.text))
+                .sum()
+        };
+        let has_ctx = tags.iter().any(|t| t.context);
+        let all_refs: Vec<&HeaderTag> = tags.iter().collect();
+        let status_refs: Vec<&HeaderTag> = tags.iter().filter(|t| !t.context).collect();
+        let prefix_w = 2 + gw as i64 + 5 + 1;
+        let all_tail_w = if all_refs.is_empty() {
+            0
+        } else {
+            1 + join_width(&all_refs) as i64
+        };
+        // Split repost/reply context onto a second indented line when keeping it inline would
+        // truncate the author name/handle.
+        let split_ctx = has_ctx && prefix_w + width(&who) as i64 + all_tail_w > w;
+        let line1_tail_w = if split_ctx {
+            if status_refs.is_empty() {
+                0
+            } else {
+                1 + join_width(&status_refs) as i64
+            }
+        } else {
+            all_tail_w
+        };
+        let who_room = (w - prefix_w - line1_tail_w).max(10) as usize;
         let who = truncate_width(&who, who_room);
         let (name_part, handle_part) = match who.strip_prefix(&format!("{name} (@")) {
             Some(_) => (who[..name.len()].to_string(), who[name.len()..].to_string()),
             None => (who.clone(), String::new()),
         };
 
-        let bw = FeedApp::list_body_width(w, gw);
+        let (line1_tags, ctx_tags) = if split_ctx {
+            tags.into_iter().partition(|t| !t.context)
+        } else {
+            (tags, Vec::new())
+        };
+
+        HeaderLayout {
+            age,
+            gw,
+            gutter,
+            name_part,
+            handle_part,
+            line1_tags,
+            ctx_tags,
+            split_ctx,
+            like_pulse,
+            fresh,
+            fresh_style,
+        }
+    }
+
+    /// Renders timeline item `i` at width `w`: header, text, quote, blank separator.
+    fn item_rows(&self, i: usize, w: i64, now: Now) -> Vec<Row> {
+        let th = &self.theme;
+        let it = &self.items[i];
+        let hdr = self.header_layout(i, w, now);
+        let heading_plain = th.heading_style().remove_modifier(Modifier::BOLD);
+
+        let bw = FeedApp::list_body_width(w, hdr.gw);
+        let meta_w = (w - 2 - hdr.gw as i64 - INDENT.len() as i64).max(1) as usize;
         let mut body = self.body_lines(it, bw);
-        let no_text = body.text.is_empty() && body.quote.is_empty();
+        let no_text = body.text.is_empty() && body.extras.is_empty() && body.quote.is_empty();
         if no_text {
             body.text = vec!["(no text)".into()];
         }
-        let link = (!it.uri.is_empty()).then(|| (2 + gw as u16, width(&age) as u16, post_link(it)));
-        let age_padded = pad(&age, 5);
+        let link = (!it.uri.is_empty())
+            .then(|| (2 + hdr.gw as u16, width(&hdr.age) as u16, post_link(it)));
+        let age_padded = pad(&hdr.age, 5);
         let mut rows = Vec::new();
+
+        let fit_ctx = |ctx: &[HeaderTag], max_w: usize| -> Vec<(String, Style, bool)> {
+            let mut out = Vec::new();
+            let mut rem = max_w;
+            for (idx, t) in ctx.iter().enumerate() {
+                if idx > 0 {
+                    if rem == 0 {
+                        break;
+                    }
+                    rem -= 1;
+                }
+                if rem == 0 {
+                    break;
+                }
+                let tw = width(&t.text);
+                if tw <= rem {
+                    out.push((t.text.clone(), t.style, t.written));
+                    rem -= tw;
+                } else {
+                    out.push((truncate_width(&t.text, rem), t.style, t.written));
+                    break;
+                }
+            }
+            out
+        };
 
         if i == self.cur {
             let sel = th.sel_style();
@@ -157,68 +285,127 @@ impl FeedApp {
                 sel
             };
             let mut spans = vec![
-                span(format!("▸ {gutter}{age_padded} "), sel),
-                span(name_part, sel.add_modifier(Modifier::BOLD)),
-                span(handle_part, selected_detail),
+                span(format!("▸ {}{age_padded} ", hdr.gutter), sel),
+                span(hdr.name_part, sel.add_modifier(Modifier::BOLD)),
+                span(hdr.handle_part, selected_detail),
             ];
-            for (j, (text, _)) in tags.iter().enumerate() {
-                let style = if Some(j) == written_idx {
+            for t in &hdr.line1_tags {
+                let style = if t.written {
                     selected_detail.add_modifier(Modifier::ITALIC)
-                } else if Some(j) == heart_idx {
-                    like_pulse.map_or(sel, |c| sel.fg(c).add_modifier(Modifier::BOLD))
+                } else if t.heart {
+                    hdr.like_pulse
+                        .map_or(sel, |c| sel.fg(c).add_modifier(Modifier::BOLD))
                 } else {
                     sel
                 };
                 spans.push(span(" ", sel));
-                spans.push(span(text.clone(), style));
+                spans.push(span(t.text.clone(), style));
             }
             rows.push(Row {
                 line: Line::from(spans),
                 link,
                 selected: true,
             });
+            if hdr.split_ctx {
+                let mut ctx_spans = vec![span(format!("  {}{INDENT}", hdr.gutter), sel)];
+                for (idx, (text, _, written)) in
+                    fit_ctx(&hdr.ctx_tags, meta_w).into_iter().enumerate()
+                {
+                    if idx > 0 {
+                        ctx_spans.push(span(" ", sel));
+                    }
+                    let style = if written {
+                        selected_detail.add_modifier(Modifier::ITALIC)
+                    } else {
+                        selected_detail
+                    };
+                    ctx_spans.push(span(text, style));
+                }
+                rows.push(Row {
+                    line: Line::from(ctx_spans),
+                    link: None,
+                    selected: true,
+                });
+            }
             for l in &body.text {
                 rows.push(Row {
-                    line: Line::from(span(format!("  {gutter}{INDENT}{l}"), sel)),
+                    line: Line::from(span(format!("  {}{INDENT}{l}", hdr.gutter), sel)),
+                    link: None,
+                    selected: true,
+                });
+            }
+            for l in &body.extras {
+                rows.push(Row {
+                    line: Line::from(vec![
+                        span(format!("  {}{INDENT}", hdr.gutter), sel),
+                        span(l.clone(), sel.add_modifier(Modifier::ITALIC)),
+                    ]),
                     link: None,
                     selected: true,
                 });
             }
             for l in &body.quote {
                 rows.push(Row {
-                    line: Line::from(span(format!("  {gutter}{INDENT}▎ {l}"), sel)),
+                    line: Line::from(span(format!("  {}{INDENT}▎ {l}", hdr.gutter), sel)),
                     link: None,
                     selected: true,
                 });
             }
         } else {
             let mut lead = vec![
-                if fresh {
-                    span("┃", fresh_style)
+                if hdr.fresh {
+                    span("┃", hdr.fresh_style)
                 } else {
                     span(" ", Style::new())
                 },
                 span(" ", Style::new()),
             ];
-            lead.push(span(gutter, Style::new()));
+            lead.push(span(hdr.gutter, Style::new()));
             let mut header = lead.clone();
             header.push(span(age_padded, th.dim_style()));
             header.push(span(" ", Style::new()));
-            header.push(span(name_part, th.title()));
-            header.push(span(handle_part, heading_plain));
-            for (text, st) in &tags {
+            header.push(span(hdr.name_part, th.title()));
+            header.push(span(hdr.handle_part, heading_plain));
+            for t in &hdr.line1_tags {
                 header.push(span(" ", Style::new()));
-                header.push(span(text.clone(), *st));
+                header.push(span(t.text.clone(), t.style));
             }
             rows.push(Row {
                 line: Line::from(header),
                 link,
                 selected: false,
             });
+            if hdr.split_ctx {
+                let mut ctx_spans = lead.clone();
+                ctx_spans.push(span(INDENT, Style::new()));
+                for (idx, (text, style, _)) in
+                    fit_ctx(&hdr.ctx_tags, meta_w).into_iter().enumerate()
+                {
+                    if idx > 0 {
+                        ctx_spans.push(span(" ", Style::new()));
+                    }
+                    ctx_spans.push(span(text, style));
+                }
+                rows.push(Row {
+                    line: Line::from(ctx_spans),
+                    link: None,
+                    selected: false,
+                });
+            }
             let body_style = if no_text { th.dim_style() } else { th.base() };
             for l in &body.text {
                 let mut spans = lead.clone();
                 spans.push(span(format!("{INDENT}{l}"), body_style));
+                rows.push(Row {
+                    line: Line::from(spans),
+                    link: None,
+                    selected: false,
+                });
+            }
+            for l in &body.extras {
+                let mut spans = lead.clone();
+                spans.push(span(INDENT, Style::new()));
+                spans.push(span(l.clone(), th.attach_style()));
                 rows.push(Row {
                     line: Line::from(spans),
                     link: None,
@@ -249,7 +436,7 @@ impl FeedApp {
         let th = &self.theme;
         if let Some(b) = &self.follows {
             let spans = vec![
-                span("rsbsky", th.title()),
+                span(APP_TITLE, th.title()),
                 span("   ", Style::new()),
                 span(
                     format!("Accounts followed by @{}", sanitize(&b.actor.handle)),
@@ -259,7 +446,7 @@ impl FeedApp {
             return Line::from(spans);
         }
         if self.tabs.len() == 1 {
-            let mut spans = vec![span(format!("rsbsky {}", self.title), th.title())];
+            let mut spans = vec![span(format!("{APP_TITLE} {}", self.title), th.title())];
             if !self.new_posts.is_empty() {
                 spans.push(span(format!(" (+{} new)", self.new_posts.len()), th.base()));
             }
@@ -268,7 +455,7 @@ impl FeedApp {
             }
             return Line::from(spans);
         }
-        let mut spans = vec![span("rsbsky", th.title())];
+        let mut spans = vec![span(APP_TITLE, th.title())];
         for (i, &t) in self.tabs.iter().enumerate() {
             spans.push(span("   ", Style::new()));
             let label = match t {
@@ -1255,7 +1442,7 @@ mod tests {
         let a = app_with(sample(), 70, 24);
         let (rows, links) = draw(&a);
         let expected = [
-            "rsbsky   Following   Reposts",
+            "🦀  rsbsky 🦋    Following   Reposts",
             "",
             "▸ 1m    Alice (@alice.test)",
             "        first post",
@@ -1268,9 +1455,9 @@ mod tests {
             "        replying here",
             "",
             "  40m   Erin (@erin.test) ♥",
-            "        look at this ▣ a cat ↗ Example https://example.com/a",
+            "        look at this",
+            "        ▣ a cat ↗ Example https://example.com/a",
             "        ▎ @frank.test: the quoted words across lines",
-            "",
             "",
             "",
             "",
@@ -1395,16 +1582,19 @@ mod tests {
             post("n1", "x.test", "X", "new", Cd::minutes(1)),
             post("n2", "y.test", "Y", "new", Cd::minutes(1)),
         ];
-        assert_eq!(draw(&a).0[0], "rsbsky   Following (+2 new)   Reposts");
+        assert_eq!(
+            draw(&a).0[0],
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts"
+        );
         a.refresh_err = Some("down".into());
         assert_eq!(
             draw(&a).0[0],
-            "rsbsky   Following (+2 new)   Reposts   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts   ⚠ refresh failed"
         );
         a.new_posts.clear();
         assert_eq!(
             draw(&a).0[0],
-            "rsbsky   Following   Reposts   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following   Reposts   ⚠ refresh failed"
         );
     }
 
@@ -1568,7 +1758,7 @@ mod tests {
             .collect();
         let mut a = app_with(items, 60, 20);
         a.cur = 12;
-        a.ensure_visible();
+        a.ensure_visible(now());
         let (rows, links) = draw(&a);
         assert!(a.list_top > 0);
         let selected = rows
@@ -1612,8 +1802,8 @@ mod tests {
             let a = app_with(make_items(), term_w, 30);
             let (rows, links) = draw(&a);
             assert_eq!(links.len(), 3, "term_w={term_w}");
-            let h0 = a.item_height(0, a.list_width());
-            let h1 = a.item_height(1, a.list_width());
+            let h0 = a.item_height(0, a.list_width(), now());
+            let h1 = a.item_height(1, a.list_width(), now());
             let y0 = 2usize;
             let y1 = y0 + h0;
             let y2 = y1 + h1;
@@ -1753,6 +1943,105 @@ mod tests {
         let w70 = max_line_w(&a);
         assert!(w70 <= 60, "w70={w70}");
     }
+
+    #[test]
+    fn long_repost_and_reply_headers_split_without_truncating_author() {
+        let mut it = post(
+            "r_long",
+            "editorialboard.bsky.social",
+            "The Editorial Board",
+            "Goldenberg quote",
+            Cd::minutes(29),
+        );
+        it.by = "hcrichardson.bsky.social".into();
+        it.reposted_at = ago(now(), Cd::minutes(2));
+        it.post.reply = true;
+        it.post.parent_handle = "anotherlonghandle.bsky.social".into();
+        it.like = "at://did:me/app.bsky.feed.like/1".into();
+
+        for w in [80u16, 120] {
+            let mut a = app_with(vec![it.clone()], w, 16);
+            let (rows, _) = draw(&a);
+            assert_eq!(
+                rows[2], "▸ 2m    The Editorial Board (@editorialboard.bsky.social) ♥",
+                "author and status stay untruncated at width {w}"
+            );
+            assert!(
+                rows[3].starts_with(
+                    "        ↻ reposted by @hcrichardson.bsky.social · written 29m ago"
+                ),
+                "context moves to indented line 2 at width {w}: {:?}",
+                rows[3]
+            );
+            assert!(rows[4].starts_with("        Goldenberg quote"));
+
+            // Also check unselected + NO_COLOR and all 6 themes.
+            a.items
+                .insert(0, post("p0", "a.test", "A", "top", Cd::minutes(1)));
+            a.cur = 0;
+            for name in crate::tui::theme::NAMES {
+                for color in [true, false] {
+                    a.theme = Theme::named(name, true, color);
+                    let (rows, _) = draw(&a);
+                    assert!(
+                        rows[5].contains("The Editorial Board (@editorialboard.bsky.social) ♥"),
+                        "{name} color={color} w={w}: {:?}",
+                        rows[5]
+                    );
+                    assert!(
+                        rows[6].contains("↻ reposted by @hcrichardson.bsky.social"),
+                        "{name} color={color} w={w}: {:?}",
+                        rows[6]
+                    );
+                }
+            }
+        }
+
+        // At 120 cols the metadata row uses the full remaining terminal width (112 cols), not
+        // the 90-col body wrap cap.
+        let a120 = app_with(vec![it.clone()], 120, 12);
+        let (rows120, _) = draw(&a120);
+        assert_eq!(
+            rows120[3],
+            "        ↻ reposted by @hcrichardson.bsky.social · written 29m ago ↳ replying to @anotherlonghandle.bsky.social"
+        );
+    }
+
+    #[test]
+    fn ensure_visible_counts_split_header_row_at_bottom_of_viewport() {
+        let mut split_it = post(
+            "r_split",
+            "editorialboard.bsky.social",
+            "The Editorial Board",
+            "body line",
+            Cd::minutes(29),
+        );
+        split_it.by = "hcrichardson.bsky.social".into();
+        split_it.reposted_at = ago(now(), Cd::minutes(2));
+        // 3 normal items (3 rows each = 9 rows) + 1 split-header item (4 rows) = 13 rows.
+        // At h = 16, content_rows = 12: without counting the split row, all 4 appear to fit
+        // (12 <= 12) and the 4th item gets dropped by the draw loop.
+        let items = vec![
+            post("p0", "a.test", "A", "one", Cd::minutes(1)),
+            post("p1", "b.test", "B", "two", Cd::minutes(2)),
+            post("p2", "c.test", "C", "three", Cd::minutes(3)),
+            split_it,
+        ];
+        let mut a = app_with(items, 80, 16);
+        a.cur = 3;
+        a.ensure_visible(now());
+        assert_eq!(a.list_top, 1);
+        let (rows, _) = draw(&a);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("▸ 2m    The Editorial Board (@editorialboard.bsky.social)")),
+            "selected split-header item must be rendered: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("body line")),
+            "selected item body must be rendered: {rows:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1831,6 +2120,43 @@ mod detail_tests {
         a
     }
 
+    #[test]
+    fn list_keeps_line_breaks_and_sets_attachments_apart() {
+        let mut a = app(100, 30);
+        a.items.truncate(1);
+        a.cur = 0;
+        a.items[0].post.text = "first line\n\n* bullet".into();
+        a.items[0].post.attach = vec!["▣ a cat".into()];
+        a.items[0].post.link = None;
+        a.items[0].post.quote = String::new();
+        a.clips.borrow_mut().clear();
+        for selected in [true, false] {
+            if !selected {
+                let mut other = a.items[0].clone();
+                other.uri.push('x');
+                a.items.insert(0, other);
+            }
+            let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+            render(&a, &mut buf, now());
+            let text = buffer_text(&buf);
+            // the last match is the second item once one is inserted, which is not selected
+            let y = text.iter().rposition(|l| l.contains("▣ a cat")).unwrap();
+            assert!(text[y - 2].ends_with("first line"), "{text:?}");
+            assert!(text[y - 1].ends_with("* bullet"), "{text:?}");
+            let italic = |row: usize| {
+                let x = text[row]
+                    .chars()
+                    .position(|c| c != ' ' && c != '▸')
+                    .unwrap();
+                buf[(x as u16, row as u16)]
+                    .modifier
+                    .contains(Modifier::ITALIC)
+            };
+            assert!(italic(y), "selected={selected}");
+            assert!(!italic(y - 1), "selected={selected}");
+        }
+    }
+
     fn rows(a: &FeedApp) -> (Vec<String>, Vec<LinkRegion>) {
         let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
         let l = render(a, &mut buf, now());
@@ -1864,7 +2190,7 @@ mod detail_tests {
         let a = loaded_app(120, 30);
         let (r, links) = rows(&a);
         let expected = [
-            ("rsbsky   Following   Reposts (0)", ""),
+            ("🦀  rsbsky 🦋    Following   Reposts (0)", ""),
             ("", ""),
             ("Alice Example  1 of 3", "▸ This post · 1 of 3"),
             ("@alice.test", "┃ 5m ago"),
@@ -1886,7 +2212,12 @@ mod detail_tests {
             ("Fol. ratio   4.0", "2d ago · reply"),
             ("", "  An older post by the same author"),
             ("Writes about birds. https://alice.example/birds", ""),
-            ("and more words to make the bio wrap around.", "3d ago"),
+            (
+                "and more words to make the bio wrap around.",
+                &"─".repeat(67),
+            ),
+            ("", ""),
+            ("", "3d ago"),
             ("", "  Another"),
         ];
         for (i, (l, rt)) in expected.iter().enumerate() {
@@ -1950,7 +2281,7 @@ mod detail_tests {
 
     #[test]
     fn narrow_terminals_stack_the_panels() {
-        let a = loaded_app(70, 40);
+        let a = loaded_app(70, 42);
         let (r, links) = rows(&a);
         assert_eq!(
             &r[2..5],
@@ -2151,6 +2482,36 @@ mod detail_tests {
             ["  link 2", "  link 3", "  link 4", "  link 5", "▸ link 6"]
         );
     }
+
+    #[test]
+    fn recent_posts_separates_consecutive_multi_paragraph_posts() {
+        let mut a = loaded_app(120, 36);
+        let p1 = crate::bsky::Post {
+            text: "First paragraph.\n\nSecond paragraph.".into(),
+            created_at: (now().wall - chrono::Duration::days(2)).to_rfc3339(),
+            ..Default::default()
+        };
+        let p2 = crate::bsky::Post {
+            text: "Next post.".into(),
+            created_at: (now().wall - chrono::Duration::days(3)).to_rfc3339(),
+            ..Default::default()
+        };
+        a.posts
+            .insert("did:a".into(), PostsSlot::Loaded(vec![p1, p2]));
+
+        for name in crate::tui::theme::NAMES {
+            for color in [true, false] {
+                a.theme = Theme::named(name, true, color);
+                let (r, _) = rows(&a);
+                let rp = r.iter().position(|l| l.ends_with("Recent posts")).unwrap();
+                let sep_count = r[rp..]
+                    .iter()
+                    .filter(|l| l.contains(&"─".repeat(67)))
+                    .count();
+                assert_eq!(sep_count, 1, "{name} color={color}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2254,7 +2615,7 @@ mod action_tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
         let links = render(&a, &mut buf, now());
         let r = buffer_text(&buf);
-        assert_eq!(r[0], "rsbsky   Accounts followed by @alice.test");
+        assert_eq!(r[0], "🦀  rsbsky 🦋    Accounts followed by @alice.test");
         assert_eq!(r[2], format!("{:<52}Recent posts", "Ex One  1 of 2+"));
         assert_eq!(r[3], "@x1.test");
         assert_eq!(r[4], format!("{:<52}2h ago", "open profile ↗"));
@@ -2341,7 +2702,7 @@ mod action_tests {
             .insert("did:x1".into(), PostsSlot::Loaded(vec![recent]));
         a.follows = Some(browser(vec![p], "c", 0));
         let r = rows(&a);
-        assert_eq!(r[0], "rsbsky   Accounts followed by @alice.test");
+        assert_eq!(r[0], "🦀  rsbsky 🦋    Accounts followed by @alice.test");
         assert_eq!(r[2], "Ex One  1 of 1+");
         let rp = r.iter().position(|l| l == "Recent posts").unwrap();
         assert!(rp > 2 && r[rp - 1].is_empty());
@@ -2526,11 +2887,16 @@ mod tab_and_review_tests {
         let (buf, lines, _) = draw_tb(&a);
         assert_eq!(
             lines[0],
-            "rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts (2)   ⚠ refresh failed"
         );
-        let fol_x = lines[0].find("Following").unwrap() as u16;
-        let rep_x = lines[0].find("Reposts (2)").unwrap() as u16;
-        let warn_x = lines[0].find("⚠ refresh failed").unwrap() as u16;
+        // The snapshot includes one cell for each emoji's trailing padding.
+        let column = |label| {
+            let start = lines[0].find(label).unwrap();
+            lines[0][..start].chars().count() as u16
+        };
+        let fol_x = column("Following");
+        let rep_x = column("Reposts (2)");
+        let warn_x = column("⚠ refresh failed");
         assert!(
             buf[(fol_x, 0)]
                 .style()
@@ -2564,7 +2930,7 @@ mod tab_and_review_tests {
         let (buf, lines, _) = draw_tb(&a);
         assert_eq!(
             lines[0],
-            "rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts (2)   ⚠ refresh failed"
         );
         let bar_x = (a.panel_widths().0 + 2) as u16;
         assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
@@ -2590,12 +2956,12 @@ mod tab_and_review_tests {
         a.tab = 1;
         a.loading = true;
         let (_, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts");
         assert_eq!(lines[2], "⣾ loading…");
 
         a.loading = false;
         let (_, lines, links) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts (2)");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts (2)");
         assert_eq!(
             lines[2],
             format!("{:<52}Reposted by @r1.test, @r2.test", "Carol  1 of 2")
@@ -2670,7 +3036,7 @@ mod tab_and_review_tests {
 
         // Loading state
         let (_, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky review");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  review");
         assert_eq!(lines[2], "⣾ loading…");
 
         // Active follower: Recent posts only (no Reposted by / Reposted post)
@@ -2693,7 +3059,7 @@ mod tab_and_review_tests {
             ),
         );
         let (buf, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky review");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  review");
         let bar_x = (a.panel_widths().0 + 2) as u16;
         assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
         assert_eq!(lines[2], format!("{:<50}┃ Recent posts", "Fiona  1 of 2"));
@@ -2748,7 +3114,7 @@ mod commit_tests {
             a.height = 10;
             render(&a, &mut buf, Now::current());
             let first = &buffer_text(&buf)[0];
-            assert!(first.starts_with("rsbsky   Following"), "{first}");
+            assert!(first.starts_with("🦀  rsbsky 🦋    Following"), "{first}");
             assert_eq!(first.ends_with("abc1234+"), shown, "width {w}: {first}");
         }
     }
@@ -2825,7 +3191,7 @@ mod compose_and_posts_tests {
         let mut a = feed_app(60, 16);
         a.start_compose(None, None);
         let (buf, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts (0)");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts (0)");
         assert_eq!(lines[2], "New post");
         assert_eq!(lines[4], "What's up?");
         assert!(
@@ -2870,7 +3236,7 @@ mod compose_and_posts_tests {
         a.spin_frame = 1;
         a.in_post = true;
         let (_, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts (0)");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts (0)");
         assert_eq!(lines[14], "⣽ posting…");
         assert!(!lines.iter().any(|l| l.contains("hidden while composing")));
     }
@@ -2918,7 +3284,7 @@ mod compose_and_posts_tests {
         a.items = vec![item("own1", "did:me", "me.test", "my own post")];
 
         let (_, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky posts");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  posts");
         let hints = a.hint_lines().join(" ");
         for want in ["d delete", "n new post", "R refresh", "? help", "q quit"] {
             assert!(hints.contains(want), "missing {want:?} in {hints}");
@@ -2930,7 +3296,7 @@ mod compose_and_posts_tests {
             item("n1", "did:me", "me.test", "new 1"),
             item("n2", "did:me", "me.test", "new 2"),
         ];
-        assert_eq!(draw_tb(&a).1[0], "rsbsky posts (+2 new)");
+        assert_eq!(draw_tb(&a).1[0], "🦀  rsbsky 🦋  posts (+2 new)");
         a.new_posts.clear();
 
         // Scrollable detail view shows scrollbar instead of [pct%] on single-tab header.
@@ -2948,7 +3314,7 @@ mod compose_and_posts_tests {
             ),
         );
         let (buf, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky posts");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  posts");
         let bar_x = (a.panel_widths().0 + 2) as u16;
         assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
     }
@@ -2991,13 +3357,16 @@ mod compose_and_posts_tests {
             now(),
         );
         let (buf, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky posts   ⚠ refresh failed");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  posts   ⚠ refresh failed");
         let warn_x = lines[0].chars().position(|c| c == '⚠').unwrap() as u16;
         assert_eq!(buf[(warn_x, 0)].style().fg, a.theme.warn);
 
         // Coexists with the (+N new) indicator.
         a.new_posts = vec![item("n1", "did:me", "me.test", "new 1")];
-        assert_eq!(draw_tb(&a).1[0], "rsbsky posts (+1 new)   ⚠ refresh failed");
+        assert_eq!(
+            draw_tb(&a).1[0],
+            "🦀  rsbsky 🦋  posts (+1 new)   ⚠ refresh failed"
+        );
 
         // A subsequent successful background check clears the warning.
         let eff = a.on_msg(Msg::RefreshTick, now());
@@ -3024,7 +3393,7 @@ mod compose_and_posts_tests {
         assert!(a.refresh_err.is_none());
         let header = &draw_tb(&a).1[0];
         assert!(!header.contains("⚠ refresh failed"), "{header}");
-        assert_eq!(header, "rsbsky posts");
+        assert_eq!(header, "🦀  rsbsky 🦋  posts");
     }
 
     #[test]
