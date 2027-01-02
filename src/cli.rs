@@ -984,7 +984,6 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             let opts = tui::FeedOptions {
                 theme: name,
                 refresh: a.refresh,
-                fancy: !boring,
                 motion: motion_enabled && !boring,
                 pages: a.pages as usize,
                 backlog: a.backlog,
@@ -1024,7 +1023,6 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             let opts = tui::PostsOptions {
                 theme: name,
                 refresh: a.refresh,
-                fancy: !boring,
                 motion: motion_enabled && !boring,
                 browser: cfg.browser.clone(),
             };

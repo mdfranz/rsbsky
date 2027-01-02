@@ -123,7 +123,7 @@ pub enum Msg {
     },
     /// The refresh timer fired.
     RefreshTick,
-    /// The fancy-mode animation timer fired.
+    /// The animation timer fired.
     AnimTick,
     /// A transient status message reached its dim or clear deadline.
     StatusTick,
@@ -285,8 +285,7 @@ pub struct FeedApp {
     pub loading: bool,
 
     pub theme: Theme,
-    pub fancy: bool,
-    /// Whether UI animations are enabled (disabled by `BSKYBAN_MOTION=0`).
+    /// Whether UI animations are enabled (disabled by `--boring` or `BSKYBAN_MOTION=0`).
     pub motion: bool,
     /// Background check interval; zero turns checking off.
     pub refresh: Duration,
@@ -381,19 +380,17 @@ impl FeedApp {
     pub fn new(
         theme: Theme,
         refresh: Duration,
-        fancy: bool,
         me_did: &str,
         me_handle: &str,
         state: State,
     ) -> Self {
-        Self::new_feed(theme, refresh, fancy, false, me_did, me_handle, state)
+        Self::new_feed(theme, refresh, false, me_did, me_handle, state)
     }
 
     /// Creates a multi-tab `feed` TUI (`Following` + `Reposts`).
     pub fn new_feed(
         theme: Theme,
         refresh: Duration,
-        fancy: bool,
         backlog: bool,
         me_did: &str,
         me_handle: &str,
@@ -412,7 +409,6 @@ impl FeedApp {
             idx: 0,
             loading: true,
             theme,
-            fancy,
             motion: true,
             refresh,
             me_did: me_did.into(),
@@ -481,15 +477,7 @@ impl FeedApp {
         me_handle: &str,
         state: State,
     ) -> Self {
-        let mut app = Self::new_feed(
-            theme,
-            Duration::ZERO,
-            false,
-            backlog,
-            me_did,
-            me_handle,
-            state,
-        );
+        let mut app = Self::new_feed(theme, Duration::ZERO, backlog, me_did, me_handle, state);
         app.mode = Mode::Review;
         app.title = "review";
         app.cand_label = "New followers";
@@ -503,12 +491,11 @@ impl FeedApp {
     pub fn new_posts(
         theme: Theme,
         refresh: Duration,
-        fancy: bool,
         me_did: &str,
         me_handle: &str,
         state: State,
     ) -> Self {
-        let mut app = Self::new_feed(theme, refresh, fancy, false, me_did, me_handle, state);
+        let mut app = Self::new_feed(theme, refresh, false, me_did, me_handle, state);
         app.mode = Mode::Posts;
         app.title = "posts";
         app.tabs = vec![TabId::Following];
@@ -1473,7 +1460,7 @@ impl FeedApp {
         }
         let at_top = self.cur == 0 && self.list_top == 0 && !self.in_post;
         let mut items = std::mem::take(&mut self.new_posts);
-        if self.fancy && self.motion {
+        if self.motion {
             for it in &items {
                 self.fresh.insert(it.key(), now.mono);
             }
@@ -1856,7 +1843,6 @@ mod tests {
         let mut a = FeedApp::new(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            true,
             "did:me",
             "me.test",
             State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -2046,7 +2032,7 @@ mod tests {
         assert_eq!(
             eff,
             [Effect::ScheduleAnim],
-            "fancy mode animates the highlight"
+            "motion mode animates the highlight"
         );
         assert!(a.new_posts.is_empty() && !a.checking);
     }
@@ -2435,7 +2421,7 @@ mod tests {
     #[test]
     fn plain_mode_does_not_animate() {
         let mut a = loaded(2);
-        a.fancy = false;
+        a.motion = false;
         let now = Now::current();
         let id = check_id(&a.on_msg(Msg::RefreshTick, now));
         assert!(
@@ -4196,7 +4182,6 @@ mod tests {
         let mut p = FeedApp::new_posts(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -4363,7 +4348,6 @@ mod tests {
         let mut p = FeedApp::new_posts(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             State::new(tempfile::tempdir().unwrap().keep().join("state.json")),

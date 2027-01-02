@@ -596,7 +596,6 @@ mod tests {
         let app = FeedApp::new(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             state,

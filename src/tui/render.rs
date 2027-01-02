@@ -580,15 +580,25 @@ fn help_groups(app: &FeedApp) -> Vec<HelpGroup> {
             ],
         )];
     }
-    let mut nav = vec![
-        ("↑ ↓ / PgUp PgDn", "move or scroll"),
-        ("Home / End", "first / last"),
-    ];
-    if app.has_timeline {
+    let is_cand = app.active() == super::feed::TabId::Candidates;
+    let mut nav = vec![(
+        "↑ ↓ / PgUp PgDn",
+        if is_cand {
+            "scroll posts"
+        } else {
+            "move or scroll"
+        },
+    )];
+    nav.push(("Home / End", "first / last"));
+    if is_cand {
+        if app.has_timeline {
+            nav.push(("← →", "prev / next"));
+        } else {
+            nav.push(("← → / h l", "prev / next"));
+        }
+    } else {
         nav.push(("→ / Esc", "open / close post"));
         nav.push(("← →", "prev / next"));
-    } else {
-        nav.push(("← → / h l", "prev / next"));
     }
     if app.tabs.len() > 1 {
         nav.push(("Tab", "switch tab"));
@@ -597,8 +607,8 @@ fn help_groups(app: &FeedApp) -> Vec<HelpGroup> {
         nav.push(("R", "refresh"));
     }
 
-    let decide = if app.tabs.len() > 1 || !app.has_timeline {
-        ("b / f / k / s", "block / follow / keep / skip")
+    let decide = if is_cand {
+        ("b / f / k / s", "block/follow/keep/skip")
     } else {
         ("b / f / k", "block / follow / keep")
     };
@@ -610,24 +620,113 @@ fn help_groups(app: &FeedApp) -> Vec<HelpGroup> {
 
     let mut groups = vec![("Navigate", nav), ("Moderate", moderate)];
     if app.has_timeline {
-        groups.push((
-            "Posts & Links",
-            vec![
-                ("n", "new post"),
-                ("r", "reply"),
-                ("t", "share / quote / repost"),
-                ("h", "like / unlike"),
-                ("d", "delete own post"),
-                ("Enter / o", "open link picker"),
-                ("i", "open images"),
-            ],
-        ));
+        let mut posts = vec![
+            ("n", "new post"),
+            ("r", "reply"),
+            ("t", "share / quote / repost"),
+            ("h", "like / unlike"),
+        ];
+        if !is_cand {
+            posts.push(("d", "delete own post"));
+        }
+        posts.push(("Enter / o", "open link picker"));
+        posts.push(("i", "open images"));
+        groups.push(("Posts & Links", posts));
     }
     groups.push((
         "General",
         vec![("?", "toggle this help"), ("q / Ctrl+C", "quit")],
     ));
     groups
+}
+
+/// Compact single-column help groups for narrow/short terminals (e.g. 75x24).
+fn compact_help_groups(app: &FeedApp) -> Vec<HelpGroup> {
+    if app.follows.is_some() {
+        return help_groups(app);
+    }
+    let is_cand = app.active() == super::feed::TabId::Candidates;
+    let mut nav = vec![
+        (
+            "↑ ↓ / PgUp PgDn",
+            if is_cand {
+                "scroll posts"
+            } else {
+                "move or scroll"
+            },
+        ),
+        ("Home / End", "first / last"),
+        if is_cand {
+            if app.has_timeline {
+                ("← →", "prev / next")
+            } else {
+                ("← → / h l", "prev / next")
+            }
+        } else {
+            ("← → / Esc", "step / open / close")
+        },
+    ];
+    if app.tabs.len() > 1 && app.has_timeline {
+        nav.push(("Tab / R", "switch tab / refresh"));
+    } else if app.has_timeline {
+        nav.push(("R", "refresh"));
+    }
+
+    let decide = if is_cand {
+        ("b / f / k / s", "block/follow/keep/skip")
+    } else {
+        ("b / f / k", "block / follow / keep")
+    };
+    let moderate = vec![decide, ("u / U / F", "unfollow / undo / follows")];
+
+    let mut groups = vec![("Navigate", nav), ("Moderate", moderate)];
+    if app.has_timeline {
+        let mut posts = vec![("n / r / t", "new / reply / share")];
+        if is_cand {
+            posts.push(("h", "like / unlike"));
+        } else {
+            posts.push(("h / d", "like / delete own"));
+        }
+        posts.push(("Enter / o / i", "links / images"));
+        groups.push(("Posts & Links", posts));
+    }
+    groups.push(("General", vec![("? / q / Ctrl+C", "help / quit")]));
+    groups
+}
+
+fn format_help_group(
+    title: &str,
+    rows: &[(&str, &str)],
+    key_w: usize,
+    th: &super::theme::Theme,
+) -> Vec<(String, Style)> {
+    let mut out = vec![(title.to_string(), th.heading_style())];
+    for (k, desc) in rows {
+        out.push((format!("{}  {desc}", pad(k, key_w)), th.base()));
+    }
+    out
+}
+
+fn single_col_help_lines(
+    groups: &[HelpGroup],
+    blank_between: bool,
+    th: &super::theme::Theme,
+) -> Vec<Line<'static>> {
+    let key_w = groups
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|(k, _)| width(k)))
+        .max()
+        .unwrap_or(1);
+    let mut lines = Vec::new();
+    for (i, (title, rows)) in groups.iter().enumerate() {
+        if blank_between && i > 0 {
+            lines.push(Line::default());
+        }
+        for (s, st) in format_help_group(title, rows, key_w, th) {
+            lines.push(Line::from(span(s, st)));
+        }
+    }
+    lines
 }
 
 /// Renders the plain centered `?` keybinding help overlay over the buffer.
@@ -637,36 +736,36 @@ fn draw_help(app: &FeedApp, buf: &mut Buffer, area: Rect) {
     }
     let th = &app.theme;
     let groups = help_groups(app);
-    let key_w = groups
-        .iter()
-        .flat_map(|(_, rows)| rows.iter().map(|(k, _)| width(k)))
-        .max()
-        .unwrap_or(1);
+    let close_hint = "Press any key to close";
+    let has_close_row = area.height >= 5;
+    let chrome_h = if has_close_row { 4 } else { 2 };
+    let max_body = (area.height as usize).saturating_sub(chrome_h);
 
-    let format_group = |title: &str, rows: &[(&str, &str)]| -> Vec<(String, Style)> {
-        let mut out = vec![(title.to_string(), th.heading_style())];
-        for (k, desc) in rows {
-            out.push((format!("{}  {desc}", pad(k, key_w)), th.base()));
-        }
-        out
-    };
-
-    let two_col = area.width >= 76 && groups.len() >= 3;
-    let inner_lines: Vec<Line<'static>> = if two_col {
+    let two_col_lines = if groups.len() >= 3 {
         // Put Navigate + Moderate on the left; Posts & Links + General on the right.
+        let left_key_w = groups[..2]
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(k, _)| width(k)))
+            .max()
+            .unwrap_or(1);
+        let right_key_w = groups[2..]
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(k, _)| width(k)))
+            .max()
+            .unwrap_or(1);
         let mut left = Vec::new();
         for (i, (title, rows)) in groups[..2].iter().enumerate() {
             if i > 0 {
                 left.push((String::new(), th.base()));
             }
-            left.extend(format_group(title, rows));
+            left.extend(format_help_group(title, rows, left_key_w, th));
         }
         let mut right = Vec::new();
         for (i, (title, rows)) in groups[2..].iter().enumerate() {
             if i > 0 {
                 right.push((String::new(), th.base()));
             }
-            right.extend(format_group(title, rows));
+            right.extend(format_help_group(title, rows, right_key_w, th));
         }
         let left_w = left
             .iter()
@@ -690,21 +789,46 @@ fn draw_help(app: &FeedApp, buf: &mut Buffer, area: Rect) {
             }
             lines.push(Line::from(spans));
         }
-        lines
-    } else {
-        let mut lines = Vec::new();
-        for (i, (title, rows)) in groups.iter().enumerate() {
-            if i > 0 {
-                lines.push(Line::default());
-            }
-            for (s, st) in format_group(title, rows) {
-                lines.push(Line::from(span(s, st)));
-            }
+        let two_w = lines
+            .iter()
+            .map(Line::width)
+            .max()
+            .unwrap_or(0)
+            .max(width(close_hint))
+            + 4;
+        if two_w <= area.width as usize && lines.len() <= max_body {
+            Some(lines)
+        } else {
+            None
         }
-        lines
+    } else {
+        None
     };
 
-    let close_hint = "Press any key to close";
+    let mut inner_lines = if let Some(lines) = two_col_lines {
+        lines
+    } else {
+        let full = single_col_help_lines(&groups, true, th);
+        if full.len() <= max_body {
+            full
+        } else {
+            let compact_groups = compact_help_groups(app);
+            single_col_help_lines(&compact_groups, false, th)
+        }
+    };
+
+    let truncated = inner_lines.len() > max_body;
+    if truncated {
+        let keep = max_body.saturating_sub(1);
+        inner_lines.truncate(keep);
+        if max_body > 0 {
+            inner_lines.push(Line::from(span(
+                "… (more keys; taller terminal needed)",
+                th.dim_style(),
+            )));
+        }
+    }
+
     let content_w = inner_lines
         .iter()
         .map(Line::width)
@@ -712,10 +836,8 @@ fn draw_help(app: &FeedApp, buf: &mut Buffer, area: Rect) {
         .unwrap_or(0)
         .max(width(close_hint));
     let box_w = ((content_w + 4) as u16).min(area.width).max(10);
-    let max_body = area.height.saturating_sub(4) as usize;
     let body_h = inner_lines.len().min(max_body);
-    let has_close_row = inner_lines.len() + 4 <= area.height as usize;
-    let box_h = ((body_h + if has_close_row { 4 } else { 2 }) as u16).min(area.height);
+    let box_h = ((body_h + chrome_h) as u16).min(area.height);
     let x0 = area.x + (area.width.saturating_sub(box_w)) / 2;
     let y0 = area.y + (area.height.saturating_sub(box_h)) / 2;
     let inner_w = box_w.saturating_sub(2) as usize;
@@ -1083,7 +1205,6 @@ mod tests {
         let mut a = FeedApp::new(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -1410,7 +1531,7 @@ mod tests {
     #[test]
     fn fancy_mode_marks_new_posts_while_they_fade() {
         let mut a = app_with(sample(), 70, 24);
-        a.fancy = true;
+        a.motion = true;
         let t0 = now();
         a.fresh.insert(a.items[1].key(), t0.mono);
         let (rows, _) = draw(&a);
@@ -1517,7 +1638,6 @@ mod detail_tests {
         let mut a = FeedApp::new(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -1880,7 +2000,6 @@ mod action_tests {
         let mut a = FeedApp::new(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -1999,7 +2118,7 @@ mod action_tests {
         a.follows = Some(b.clone());
         assert_eq!(rows(&a)[2], "No accounts found.");
 
-        // Scrollable recent posts add [pct%] to the follows header.
+        // Scrollable recent posts draw the panel scrollbar without [pct%] in the header.
         a.on_msg(Msg::Resize(120, 16), now());
         a.follows = Some(browser(vec![account("x1", "One", "")], "", 0));
         a.posts.insert(
@@ -2169,7 +2288,6 @@ mod tab_and_review_tests {
         let mut a = FeedApp::new_feed(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             false,
             "did:me",
             "me.test",
@@ -2445,7 +2563,6 @@ mod commit_tests {
             Theme::named("dark", true, true),
             std::time::Duration::ZERO,
             false,
-            false,
             "did:me",
             "me.test",
             State::new(dir.path().join("state.json")),
@@ -2514,7 +2631,6 @@ mod compose_and_posts_tests {
         let mut a = FeedApp::new_feed(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             false,
             "did:me",
             "me.test",
@@ -2619,7 +2735,6 @@ mod compose_and_posts_tests {
         let mut a = FeedApp::new_posts(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -2669,7 +2784,6 @@ mod compose_and_posts_tests {
         let mut a = FeedApp::new_posts(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -2756,7 +2870,6 @@ mod compose_and_posts_tests {
             Theme::named("dark", true, true),
             Duration::from_secs(30),
             false,
-            false,
             "did:me",
             "me.test",
             crate::store::State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -2814,7 +2927,6 @@ mod compose_and_posts_tests {
         let mut a = FeedApp::new_feed(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             false,
             "did:me",
             "me.test",
@@ -2931,7 +3043,6 @@ mod scrollbar_and_help_tests {
         let mut a = FeedApp::new_feed(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            true,
             false,
             "did:me",
             "me.test",
@@ -3103,6 +3214,7 @@ mod scrollbar_and_help_tests {
 
     #[test]
     fn help_overlay_renders_at_80_and_120_and_clears_links() {
+        // Following tab at 80 and 120 columns fits two columns with full descriptions.
         for w in [80u16, 120u16] {
             let mut a = detail_app(w, 24, 3);
             a.show_help = true;
@@ -3110,11 +3222,24 @@ mod scrollbar_and_help_tests {
             assert!(links.is_empty(), "help overlay suppresses OSC 8 links");
             let joined = lines.join("\n");
             for want in [
-                "Help",
+                "┌─ Help ",
                 "Navigate",
+                "move or scroll",
+                "open / close post",
+                "switch tab",
                 "Moderate",
+                "block / follow / keep",
+                "unfollow / undo",
+                "browse follows",
                 "Posts & Links",
+                "share / quote / repost",
+                "like / unlike",
+                "delete own post",
+                "open link picker",
+                "open images",
                 "General",
+                "toggle this help",
+                "quit",
                 "Press any key to close",
             ] {
                 assert!(
@@ -3122,8 +3247,59 @@ mod scrollbar_and_help_tests {
                     "width={w} missing {want:?}:\n{joined}"
                 );
             }
+            assert!(!joined.contains("skip"), "Following tab has no skip");
             assert!(lines.iter().all(|l| width(l) <= w as usize));
         }
+
+        // Reposts tab at 80 columns fits two columns without clipping and lists skip, not open/close or delete.
+        let mut rep = detail_app(80, 24, 3);
+        rep.list = vec![prof("did:a", "alice.test", "Alice")];
+        rep.tab = 1;
+        rep.show_help = true;
+        let (_buf, lines, _) = draw_buf(&rep);
+        let joined = lines.join("\n");
+        for want in [
+            "scroll posts",
+            "block/follow/keep/skip",
+            "share / quote / repost",
+            "open link picker",
+            "open images",
+            "toggle this help",
+            "quit",
+            "Press any key to close",
+        ] {
+            assert!(
+                joined.contains(want),
+                "reposts 80x24 missing {want:?}:\n{joined}"
+            );
+        }
+        assert!(!joined.contains("open / close post"));
+        assert!(!joined.contains("delete own post"));
+
+        // Narrow 75x24 uses compact single-column fallback so all groups and close hint fit.
+        let mut narrow = detail_app(75, 24, 3);
+        narrow.show_help = true;
+        let (_buf, lines, _) = draw_buf(&narrow);
+        let joined = lines.join("\n");
+        for want in [
+            "Navigate",
+            "Moderate",
+            "Posts & Links",
+            "links / images",
+            "General",
+            "help / quit",
+            "Press any key to close",
+        ] {
+            assert!(joined.contains(want), "75x24 missing {want:?}:\n{joined}");
+        }
+
+        // Very short terminal shows a visible truncation indicator and keeps the close hint.
+        let mut short = detail_app(75, 12, 3);
+        short.show_help = true;
+        let (_buf, lines, _) = draw_buf(&short);
+        let joined = lines.join("\n");
+        assert!(joined.contains("… (more keys"), "short 75x12:\n{joined}");
+        assert!(joined.contains("Press any key to close"));
 
         // Tiny terminal does not panic.
         let mut tiny = detail_app(6, 4, 1);
