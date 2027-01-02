@@ -23,17 +23,39 @@ pub fn requested() -> bool {
     cfg!(feature = "logfire") && token_present(std::env::var("LOGFIRE_TOKEN").ok().as_deref())
 }
 
-/// Holds the exporter for the life of the process. Call [`Telemetry::shutdown`] before
-/// exiting: `std::process::exit` skips destructors, so dropping is not enough to flush.
+/// Holds the exporter for the life of the process.
+///
+/// Dropping `Telemetry` (including during a panic unwind) flushes pending spans within
+/// [`FLUSH_BUDGET`]. Call [`Telemetry::shutdown`] explicitly before returning when the caller
+/// exits via `std::process::exit`, which skips destructors.
 pub struct Telemetry {
     #[cfg(feature = "logfire")]
     inner: Option<logfire::Logfire>,
+    #[cfg(test)]
+    test_flush: Option<(std::time::Duration, Box<dyn FnOnce() + Send>)>,
 }
 
-/// How long exit may wait for pending spans. Exporting happens on a background thread; an
-/// unreachable collector must not make the CLI hang.
-#[cfg(feature = "logfire")]
+/// How long exit or panic unwind may wait for pending spans. Exporting happens on a
+/// background thread; an unreachable collector must not make the CLI hang.
+#[cfg(any(feature = "logfire", test))]
 const FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Runs `work` on a background thread and waits at most `budget` for it to finish.
+/// Never panics if spawning fails (safe to call from `Drop` during stack unwind).
+#[cfg(any(feature = "logfire", test))]
+fn run_bounded(budget: std::time::Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("rsbsky-telemetry-flush".into())
+        .spawn(move || {
+            work();
+            let _ = tx.send(());
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    rx.recv_timeout(budget).is_ok()
+}
 
 impl Telemetry {
     /// Telemetry that does nothing.
@@ -41,6 +63,8 @@ impl Telemetry {
         Telemetry {
             #[cfg(feature = "logfire")]
             inner: None,
+            #[cfg(test)]
+            test_flush: None,
         }
     }
 
@@ -65,25 +89,41 @@ impl Telemetry {
                 return Telemetry::off();
             }
             match configure() {
-                Ok(l) => return Telemetry { inner: Some(l) },
+                Ok(l) => {
+                    return Telemetry {
+                        inner: Some(l),
+                        #[cfg(test)]
+                        test_flush: None,
+                    };
+                }
                 Err(e) => eprintln!("warning: logfire disabled: {e}"),
             }
         }
         Telemetry::off()
     }
 
-    /// Flushes pending spans, waiting at most a few seconds.
-    pub fn shutdown(self) {
+    fn flush_inner(&mut self) {
         #[cfg(feature = "logfire")]
-        if let Some(l) = self.inner {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(l.shutdown());
+        if let Some(l) = self.inner.take() {
+            let _ = run_bounded(FLUSH_BUDGET, move || {
+                let _ = l.shutdown();
             });
-            if rx.recv_timeout(FLUSH_BUDGET).is_err() {
-                // collector unreachable or slow: give up rather than delay exit
-            }
         }
+        #[cfg(test)]
+        if let Some((budget, hook)) = self.test_flush.take() {
+            let _ = run_bounded(budget, hook);
+        }
+    }
+
+    /// Flushes pending spans, waiting at most [`FLUSH_BUDGET`].
+    pub fn shutdown(mut self) {
+        self.flush_inner();
+    }
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        self.flush_inner();
     }
 }
 
@@ -121,5 +161,80 @@ mod tests {
         let t = Telemetry::off();
         assert!(!t.active());
         t.shutdown();
+    }
+
+    fn with_test_flush(
+        budget: std::time::Duration,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> Telemetry {
+        Telemetry {
+            #[cfg(feature = "logfire")]
+            inner: None,
+            test_flush: Some((budget, Box::new(hook))),
+        }
+    }
+
+    #[test]
+    fn shutdown_flushes_once_and_drop_does_not_double_flush() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let t = with_test_flush(FLUSH_BUDGET, move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        t.shutdown();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drop_flushes_on_normal_drop_and_panic_unwind() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // Normal drop without explicit shutdown().
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        {
+            let _t = with_test_flush(FLUSH_BUDGET, move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Panic unwind without explicit shutdown().
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _t = with_test_flush(FLUSH_BUDGET, move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+            panic!("boom");
+        }));
+        assert!(res.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drop_bounds_slow_flush_on_panic_unwind() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _t = with_test_flush(std::time::Duration::from_millis(100), move || {
+                let _ = release_rx.recv();
+            });
+            panic!("boom while collector stalled");
+        }));
+        let elapsed = start.elapsed();
+        drop(release_tx);
+        assert!(res.is_err());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "panic unwind took {elapsed:?}, expected bounded drop flush"
+        );
     }
 }
