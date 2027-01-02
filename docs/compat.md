@@ -146,6 +146,9 @@ Unlike Go, each main view shows a short footer that fits one row at 80 columns a
 ## Panel scrollbar
 Unlike Go, overflowing right-hand/posts panels draw a one-column scrollbar (`┃` bold thumb, `│` dim track) instead of `[pct%]` in the title row. Side by side, it sits in the 4-column gap between panels (column `lw + 2`); when stacked on narrow terminals, it sits in the rightmost column beside the posts section only (leaving a blank gap column so text and links never overlap).
 
+## List post line breaks
+Unlike Go, which flattens a list preview into one paragraph, rsbsky keeps the post's line breaks (dropping blank lines) within the 3-line text preview. Attachments and the link card follow on one extra line, or take up to 3 lines when the post has no text. In both the list and detail views they are dim and italic, so they stand apart from the prose even under `NO_COLOR`.
+
 ## List post wrap width
 Unlike Go, wrapped post prose and quoted text in the list views are capped at 90 columns on wide terminals for readability. Narrow terminals (`<= 90` columns) are unaffected, and the wrap cache still clears on width changes.
 

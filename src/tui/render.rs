@@ -243,7 +243,7 @@ impl FeedApp {
         let bw = FeedApp::list_body_width(w, hdr.gw);
         let meta_w = (w - 2 - hdr.gw as i64 - INDENT.len() as i64).max(1) as usize;
         let mut body = self.body_lines(it, bw);
-        let no_text = body.text.is_empty() && body.quote.is_empty();
+        let no_text = body.text.is_empty() && body.extras.is_empty() && body.quote.is_empty();
         if no_text {
             body.text = vec!["(no text)".into()];
         }
@@ -334,6 +334,16 @@ impl FeedApp {
                     selected: true,
                 });
             }
+            for l in &body.extras {
+                rows.push(Row {
+                    line: Line::from(vec![
+                        span(format!("  {}{INDENT}", hdr.gutter), sel),
+                        span(l.clone(), sel.add_modifier(Modifier::ITALIC)),
+                    ]),
+                    link: None,
+                    selected: true,
+                });
+            }
             for l in &body.quote {
                 rows.push(Row {
                     line: Line::from(span(format!("  {}{INDENT}▎ {l}", hdr.gutter), sel)),
@@ -386,6 +396,16 @@ impl FeedApp {
             for l in &body.text {
                 let mut spans = lead.clone();
                 spans.push(span(format!("{INDENT}{l}"), body_style));
+                rows.push(Row {
+                    line: Line::from(spans),
+                    link: None,
+                    selected: false,
+                });
+            }
+            for l in &body.extras {
+                let mut spans = lead.clone();
+                spans.push(span(INDENT, Style::new()));
+                spans.push(span(l.clone(), th.attach_style()));
                 rows.push(Row {
                     line: Line::from(spans),
                     link: None,
@@ -1435,9 +1455,9 @@ mod tests {
             "        replying here",
             "",
             "  40m   Erin (@erin.test) ♥",
-            "        look at this ▣ a cat ↗ Example https://example.com/a",
+            "        look at this",
+            "        ▣ a cat ↗ Example https://example.com/a",
             "        ▎ @frank.test: the quoted words across lines",
-            "",
             "",
             "",
             "",
@@ -2098,6 +2118,43 @@ mod detail_tests {
         ];
         a.on_msg(Msg::Resize(w, h), now());
         a
+    }
+
+    #[test]
+    fn list_keeps_line_breaks_and_sets_attachments_apart() {
+        let mut a = app(100, 30);
+        a.items.truncate(1);
+        a.cur = 0;
+        a.items[0].post.text = "first line\n\n* bullet".into();
+        a.items[0].post.attach = vec!["▣ a cat".into()];
+        a.items[0].post.link = None;
+        a.items[0].post.quote = String::new();
+        a.clips.borrow_mut().clear();
+        for selected in [true, false] {
+            if !selected {
+                let mut other = a.items[0].clone();
+                other.uri.push('x');
+                a.items.insert(0, other);
+            }
+            let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
+            render(&a, &mut buf, now());
+            let text = buffer_text(&buf);
+            // the last match is the second item once one is inserted, which is not selected
+            let y = text.iter().rposition(|l| l.contains("▣ a cat")).unwrap();
+            assert!(text[y - 2].ends_with("first line"), "{text:?}");
+            assert!(text[y - 1].ends_with("* bullet"), "{text:?}");
+            let italic = |row: usize| {
+                let x = text[row]
+                    .chars()
+                    .position(|c| c != ' ' && c != '▸')
+                    .unwrap();
+                buf[(x as u16, row as u16)]
+                    .modifier
+                    .contains(Modifier::ITALIC)
+            };
+            assert!(italic(y), "selected={selected}");
+            assert!(!italic(y - 1), "selected={selected}");
+        }
     }
 
     fn rows(a: &FeedApp) -> (Vec<String>, Vec<LinkRegion>) {

@@ -133,12 +133,12 @@ impl FeedApp {
             self.body(&mut lines, p.text.trim(), w, None, "");
         }
         for a in &p.attach {
-            self.body(&mut lines, a, w, Some(dim), "");
+            self.body(&mut lines, a, w, Some(self.theme.attach_style()), "");
         }
         if let Some(c) = &p.link {
             let label = c.label(&p.text);
             if !label.is_empty() {
-                self.body(&mut lines, &label, w, Some(dim), "");
+                self.body(&mut lines, &label, w, Some(self.theme.attach_style()), "");
             }
         }
         if !p.quote.is_empty() {

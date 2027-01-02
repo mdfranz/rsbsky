@@ -253,6 +253,8 @@ pub enum PostsSlot {
 #[derive(Clone, Default)]
 pub(super) struct Clipped {
     pub text: Vec<String>,
+    /// Attachments and link card, drawn apart from the text.
+    pub extras: Vec<String>,
     pub quote: Vec<String>,
 }
 
@@ -793,8 +795,12 @@ impl FeedApp {
         if let Some(c) = self.clips.borrow().get(&key) {
             return c.clone();
         }
+        let text = clip(&it.post.preview_text(), bw, PREVIEW_LINES);
+        // attachments get one line under the text, or the whole preview when there is none
+        let extra_lines = if text.is_empty() { PREVIEW_LINES } else { 1 };
         let c = Clipped {
-            text: clip(&it.post.preview(), bw, PREVIEW_LINES),
+            extras: clip(&it.post.preview_extras(), bw, extra_lines),
+            text,
             quote: clip(&collapse_ws(&it.post.quote), bw - 2, QUOTE_LINES),
         };
         if !it.uri.is_empty() {
@@ -804,12 +810,12 @@ impl FeedApp {
         c
     }
 
-    /// Rows item `i` occupies: header (1 or 2 rows), text/quote lines (or "(no text)"), blank separator.
+    /// Rows item `i` occupies: header (1 or 2 rows), text/attachment/quote lines (or "(no text)"), blank separator.
     pub fn item_height(&self, i: usize, w: i64, now: Now) -> usize {
         let hdr = self.header_layout(i, w, now);
         let c = self.body_lines(&self.items[i], Self::list_body_width(w, hdr.gw));
         let hdr_rows = 1 + usize::from(hdr.split_ctx);
-        hdr_rows + (c.text.len() + c.quote.len()).max(1) + 1
+        hdr_rows + (c.text.len() + c.extras.len() + c.quote.len()).max(1) + 1
     }
 
     /// Scrolls the list so the selected item is fully on screen.

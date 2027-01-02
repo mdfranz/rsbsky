@@ -314,10 +314,20 @@ impl LinkCard {
 }
 
 impl Post {
-    /// The post's text, attachments and link card as one paragraph.
-    pub fn preview(&self) -> String {
-        let mut parts = vec![self.text.clone()];
-        parts.extend(self.attach.iter().cloned());
+    /// The post's text with its line breaks kept; blank lines are dropped so that they do not
+    /// use up a short preview.
+    pub fn preview_text(&self) -> String {
+        self.text
+            .lines()
+            .map(collapse_ws)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Attachments and link card as one paragraph, shown apart from the text.
+    pub fn preview_extras(&self) -> String {
+        let mut parts = self.attach.clone();
         if let Some(l) = &self.link {
             parts.push(l.label(&self.text));
         }
