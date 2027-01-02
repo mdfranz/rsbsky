@@ -429,6 +429,8 @@ impl FeedApp {
             let mut spans = vec![span(format!("{APP_TITLE} {}", self.title), th.title())];
             if !self.new_posts.is_empty() {
                 spans.push(span(format!(" (+{} new)", self.new_posts.len()), th.base()));
+            } else if self.unseen_above > 0 {
+                spans.push(span(format!(" (↑{} new)", self.unseen_above), th.base()));
             }
             if self.refresh_err.is_some() {
                 spans.push(span("   ⚠ refresh failed", th.warn_style()));
@@ -443,6 +445,8 @@ impl FeedApp {
                     let mut s = "Following".to_string();
                     if !self.new_posts.is_empty() {
                         s.push_str(&format!(" (+{} new)", self.new_posts.len()));
+                    } else if self.unseen_above > 0 {
+                        s.push_str(&format!(" (↑{} new)", self.unseen_above));
                     }
                     s
                 }
@@ -1576,6 +1580,11 @@ mod tests {
             draw(&a).0[0],
             "🦀  rsbsky 🦋    Following   Reposts   ⚠ refresh failed"
         );
+        a.unseen_above = 3;
+        a.refresh_err = None;
+        assert_eq!(draw(&a).0[0], "rsbsky   Following (↑3 new)   Reposts");
+        a.unseen_above = 0;
+        assert_eq!(draw(&a).0[0], "rsbsky   Following   Reposts");
     }
 
     #[test]

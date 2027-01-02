@@ -152,6 +152,9 @@ Unlike Go, wrapped post prose and quoted text in the list views are capped at 90
 ## List headers & Recent posts separators
 Unlike Go, long repost/reply headers in the list view split their `↻ reposted by … · written … ↳ replying to …` metadata onto a second indented line whenever keeping it inline would truncate the author name/handle (keeping `♥`, `new`, and decision tags on the author line). In the detail view's `Recent posts` section, consecutive posts are separated by a dim horizontal rule (`─`) so multi-paragraph posts remain visually distinct.
 
+## Background timeline updates
+Unlike Go (which holds background refresh results in `(+N new)` whenever you are not at row 0), `rsbsky` silently inserts newly arrived posts above your viewport on `Following` whenever no modal, overlay, or action is active—preserving your reading position and showing a top `(↑N new)` indicator next to `Following` that shrinks as you scroll up and clears at the top (or on `R`). Posts found while in a post detail view, composer, help overlay, or `Reposts` tab are still held in `(+N new)` and auto-flush when you return to the `Following` list.
+
 ## `rsbsky`-specific additions
 - **`rsbsky timeline [--author ACTOR]... [--since DUR|RFC3339] [-n N] [--json] [--no-reposts] [--no-replies] [--has-links] [--links]`:** a read-only headless command that exports posts from your home (`Following`) timeline—or from one or more specific accounts via `app.bsky.feed.getAuthorFeed` when `--author` is passed—as plain text or compact JSON Lines for scripting and summarization (ignores `BSKYBAN_THEME` and never writes `state.json` or `audit.jsonl`). JSONL entries include a deduplicated `links` array of external article URLs (from link cards, inline text, and quoted posts); `--has-links` filters to posts with external URLs, and `--links` prints only deduplicated external URLs. `rsbsky feed --list [--json]` remains strictly Go-compatible (repost candidates only).
 
