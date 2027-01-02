@@ -804,15 +804,16 @@ impl FeedApp {
         c
     }
 
-    /// Rows item `i` occupies: header, text/quote lines (or "(no text)"), blank separator.
-    pub fn item_height(&self, i: usize, w: i64) -> usize {
-        let gw = if self.in_thread(i) { 4 } else { 0 };
-        let c = self.body_lines(&self.items[i], Self::list_body_width(w, gw));
-        1 + (c.text.len() + c.quote.len()).max(1) + 1
+    /// Rows item `i` occupies: header (1 or 2 rows), text/quote lines (or "(no text)"), blank separator.
+    pub fn item_height(&self, i: usize, w: i64, now: Now) -> usize {
+        let hdr = self.header_layout(i, w, now);
+        let c = self.body_lines(&self.items[i], Self::list_body_width(w, hdr.gw));
+        let hdr_rows = 1 + usize::from(hdr.split_ctx);
+        hdr_rows + (c.text.len() + c.quote.len()).max(1) + 1
     }
 
     /// Scrolls the list so the selected item is fully on screen.
-    pub fn ensure_visible(&mut self) {
+    pub fn ensure_visible(&mut self, now: Now) {
         if self.items.is_empty() {
             return;
         }
@@ -822,7 +823,7 @@ impl FeedApp {
         let (w, room) = (self.list_width(), self.avail());
         let (mut h, mut low) = (0, self.cur);
         for i in (self.list_top..=self.cur).rev() {
-            h += self.item_height(i, w);
+            h += self.item_height(i, w, now);
             if h > room {
                 break;
             }
@@ -1181,7 +1182,7 @@ impl FeedApp {
             KeyCode::Esc | KeyCode::Backspace => {
                 self.in_post = false;
                 self.scroll = 0;
-                self.ensure_visible();
+                self.ensure_visible(now);
                 None
             }
             KeyCode::Char('U') => return self.undo_key(now),
@@ -1200,7 +1201,7 @@ impl FeedApp {
             self.scroll = 0;
             self.clear_status();
             self.err = None;
-            self.ensure_visible();
+            self.ensure_visible(now);
         }
         let mut effects = self.maybe_load_more();
         effects.extend(self.prefetch(now));
@@ -1491,7 +1492,7 @@ impl FeedApp {
         }
         self.set_status(status, now);
         self.new_gap = false;
-        self.ensure_visible();
+        self.ensure_visible(now);
         let mut effects = self.schedule_anim();
         effects.extend(self.prefetch(now));
         effects
@@ -1567,7 +1568,7 @@ impl FeedApp {
                 }
                 self.width = w;
                 self.height = h;
-                self.ensure_visible();
+                self.ensure_visible(now);
                 self.clamp_scroll(now);
                 Vec::new()
             }
@@ -1699,7 +1700,7 @@ impl FeedApp {
                     Ok((items, cursor)) => {
                         self.items.extend(items);
                         self.tl_cursor = cursor;
-                        self.ensure_visible();
+                        self.ensure_visible(now);
                     }
                 }
                 self.prefetch(now)
@@ -2455,7 +2456,7 @@ mod tests {
         a.on_msg(Msg::Resize(100, 20), Now::current());
         assert!(a.list_top <= a.cur && a.list_top > 0);
         let used: usize = (a.list_top..=a.cur)
-            .map(|i| a.item_height(i, a.list_width()))
+            .map(|i| a.item_height(i, a.list_width(), Now::current()))
             .sum();
         assert!(used <= a.avail());
     }
