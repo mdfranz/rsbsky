@@ -319,7 +319,7 @@ impl FeedApp {
                 self.reply_to = None;
                 self.quoting = None;
                 self.err = None;
-                Vec::new()
+                self.flush_pending_if_ready(now)
             }
             KeyCode::Enter => {
                 let text = self.input.value.trim().to_string();
@@ -330,8 +330,9 @@ impl FeedApp {
                         self.composing = false;
                         self.quoting = None;
                         self.err = None;
+                        let effects = self.flush_pending_if_ready(now);
                         self.set_status("you already reposted this post", now);
-                        return Vec::new();
+                        return effects;
                     }
                     let quote = q.ref_();
                     self.busy = true;
@@ -571,6 +572,7 @@ impl FeedApp {
             effects.push(Effect::Quit);
             return effects;
         }
+        effects.extend(self.flush_pending_if_ready(now));
         effects.extend(self.prefetch(now));
         effects
     }

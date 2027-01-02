@@ -318,6 +318,8 @@ pub struct FeedApp {
     pub more_busy: bool,
     /// New posts found by a check but not yet inserted (newest first).
     pub new_posts: Vec<FeedItem>,
+    /// Newly inserted posts currently sitting above `list_top`.
+    pub unseen_above: usize,
     /// ...and there were more than one check could fetch.
     pub new_gap: bool,
     pub checking: bool,
@@ -431,6 +433,7 @@ impl FeedApp {
             follow_loading: true,
             more_busy: false,
             new_posts: Vec::new(),
+            unseen_above: 0,
             new_gap: false,
             checking: false,
             apply_when_done: false,
@@ -830,6 +833,28 @@ impl FeedApp {
             low = i;
         }
         self.list_top = low;
+        self.unseen_above = self.unseen_above.min(self.list_top);
+    }
+
+    /// Whether the reader is on the `Following` list with no modal, overlay, or action
+    /// in progress, so new posts can be inserted above the viewport without disrupting them.
+    pub fn can_insert_above(&self) -> bool {
+        self.active() == TabId::Following
+            && self.follows.is_none()
+            && self.picking.is_none()
+            && !self.show_help
+            && !self.in_post
+            && !self.composing
+            && !self.busy
+            && self.pending.is_none()
+    }
+
+    /// Flushes any held `new_posts` if we have returned to the `Following` list unblocked.
+    pub(super) fn flush_pending_if_ready(&mut self, now: Now) -> Vec<Effect> {
+        if !self.new_posts.is_empty() && self.can_insert_above() {
+            return self.apply_pending(now);
+        }
+        Vec::new()
     }
 
     /// The reader is on the first post of Following with nothing open or being written, so
@@ -1023,13 +1048,17 @@ impl FeedApp {
             if ctrl_c {
                 return self.quit_key();
             }
-            return Vec::new();
+            return self.flush_pending_if_ready(now);
         }
         if self.picking.is_some() && !ctrl_c {
-            return self.pick_key(key.code);
+            let mut effects = self.pick_key(key.code);
+            effects.extend(self.flush_pending_if_ready(now));
+            return effects;
         }
         if self.follows.is_some() && !ctrl_c {
-            return self.follows_key(key.code, now);
+            let mut effects = self.follows_key(key.code, now);
+            effects.extend(self.flush_pending_if_ready(now));
+            return effects;
         }
         if ctrl_c || (key.code == KeyCode::Char('q') && key.modifiers.is_empty()) {
             return self.quit_key();
@@ -1092,7 +1121,9 @@ impl FeedApp {
                 self.scroll = 0;
                 self.clear_status();
                 self.err = None;
-                return self.prefetch(now);
+                let mut effects = self.flush_pending_if_ready(now);
+                effects.extend(self.prefetch(now));
+                return effects;
             }
             _ => {}
         }
@@ -1204,6 +1235,9 @@ impl FeedApp {
             self.ensure_visible(now);
         }
         let mut effects = self.maybe_load_more();
+        if !self.in_post {
+            effects.extend(self.flush_pending_if_ready(now));
+        }
         effects.extend(self.prefetch(now));
         effects
     }
@@ -1396,6 +1430,7 @@ impl FeedApp {
     fn refresh_key(&mut self, now: Now) -> Vec<Effect> {
         self.cur = 0;
         self.list_top = 0;
+        self.unseen_above = 0;
         self.in_post = false;
         if self.active() == TabId::Following {
             self.scroll = 0;
@@ -1481,6 +1516,9 @@ impl FeedApp {
         if !at_top {
             self.cur += n;
             self.list_top += n;
+            self.unseen_above += n;
+        } else {
+            self.unseen_above = 0;
         }
         let mut status = if n == 1 {
             "1 new post".into()
@@ -1775,11 +1813,12 @@ impl FeedApp {
         fresh.append(&mut self.new_posts);
         self.new_posts = fresh;
         self.new_gap |= outcome.gap;
-        if manual || self.reading_top() {
+        if manual || self.can_insert_above() {
             if manual {
                 // R means "take me to the top", even if you moved while the check ran
                 self.cur = 0;
                 self.list_top = 0;
+                self.unseen_above = 0;
                 self.in_post = false;
                 self.scroll = 0;
             }
@@ -2049,7 +2088,7 @@ mod tests {
     }
 
     #[test]
-    fn background_result_is_held_when_reading_elsewhere() {
+    fn background_result_inserts_above_viewport_when_scrolled() {
         let mut a = loaded(10);
         let now = Now::current();
         a.on_key(key(KeyCode::Down), now);
@@ -2064,11 +2103,12 @@ mod tests {
             now,
         );
         assert_eq!(
-            (a.items.len(), a.new_posts.len(), a.cur),
-            (10, 1, 2),
-            "held, selection untouched"
+            (a.items.len(), a.new_posts.len(), a.cur, a.unseen_above),
+            (11, 0, 3, 1),
+            "silently inserted above viewport, selection preserved"
         );
-        // a second check finds another post: the pending list grows, newest first
+        assert_eq!(a.status, "1 new post");
+        // a second check inserts another post above the viewport
         let id = check_id(&a.on_msg(Msg::RefreshTick, now));
         a.on_msg(
             Msg::Check {
@@ -2079,21 +2119,114 @@ mod tests {
             now,
         );
         assert_eq!(
-            a.new_posts
-                .iter()
-                .map(|i| i.uri.rsplit('/').next().unwrap())
-                .collect::<Vec<_>>(),
-            ["n2", "n1"]
-        );
-        // R inserts without another fetch and jumps to the top
-        let eff = a.on_key(key(KeyCode::Char('R')), now);
-        assert_eq!(eff, [Effect::ScheduleAnim]);
-        assert_eq!(
-            (a.items.len(), a.cur, a.list_top, a.new_posts.len()),
-            (12, 0, 0, 0)
+            (a.items.len(), a.cur, a.unseen_above),
+            (12, 4, 2),
+            "unseen_above accumulates"
         );
         assert_eq!(a.items[0].uri.rsplit('/').next(), Some("n2"));
-        assert_eq!(a.status, "2 new posts");
+        assert_eq!(a.items[1].uri.rsplit('/').next(), Some("n1"));
+
+        // Scrolling up into the newly inserted posts shrinks unseen_above and clears at top.
+        a.on_key(key(KeyCode::Home), now);
+        assert_eq!((a.cur, a.list_top, a.unseen_above), (0, 0, 0));
+
+        // Scrolled down again with unseen_above > 0: R jumps to top and clears it.
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Down), now);
+        let id = check_id(&a.on_msg(Msg::RefreshTick, now));
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(outcome(&["n3"], false)),
+            },
+            now,
+        );
+        assert_eq!(a.unseen_above, 1);
+        a.on_key(key(KeyCode::Char('R')), now);
+        assert_eq!((a.cur, a.list_top, a.unseen_above), (0, 0, 0));
+    }
+
+    #[test]
+    fn held_posts_auto_flush_when_returning_to_following_list() {
+        let now = Now::current();
+
+        // 1. Held during in_post, flushed on Esc.
+        let mut a = loaded(4);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Right), now);
+        assert!(a.in_post);
+        let id = check_id(&a.on_msg(Msg::RefreshTick, now));
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(outcome(&["p1"], false)),
+            },
+            now,
+        );
+        assert_eq!(a.new_posts.len(), 1);
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.in_post);
+        assert!(a.new_posts.is_empty());
+        assert_eq!((a.items.len(), a.cur, a.unseen_above), (5, 2, 1));
+
+        // 2. Held during show_help, flushed when dismissed.
+        let mut a = loaded(4);
+        a.on_key(key(KeyCode::Char('?')), now);
+        assert!(a.show_help);
+        let id = check_id(&a.on_msg(Msg::RefreshTick, now));
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(outcome(&["p2"], false)),
+            },
+            now,
+        );
+        assert_eq!(a.new_posts.len(), 1);
+        a.on_key(key(KeyCode::Char(' ')), now);
+        assert!(!a.show_help);
+        assert!(a.new_posts.is_empty());
+        assert_eq!((a.items.len(), a.cur, a.unseen_above), (5, 0, 0));
+
+        // 3. Held during composing, flushed on Esc.
+        let mut a = loaded(4);
+        a.on_key(key(KeyCode::Char('n')), now);
+        assert!(a.composing);
+        let id = check_id(&a.on_msg(Msg::RefreshTick, now));
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(outcome(&["p3"], false)),
+            },
+            now,
+        );
+        assert_eq!(a.new_posts.len(), 1);
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.composing);
+        assert!(a.new_posts.is_empty());
+        assert_eq!(a.items.len(), 5);
+
+        // 4. Held on Reposts tab, flushed when switching back via Tab.
+        let mut a = loaded(4);
+        a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(a.active(), TabId::Candidates);
+        let id = check_id(&a.on_msg(Msg::RefreshTick, now));
+        a.on_msg(
+            Msg::Check {
+                id,
+                manual: false,
+                result: Ok(outcome(&["p4"], false)),
+            },
+            now,
+        );
+        assert_eq!(a.new_posts.len(), 1);
+        a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(a.active(), TabId::Following);
+        assert!(a.new_posts.is_empty());
+        assert_eq!(a.items.len(), 5);
     }
 
     #[test]
@@ -2125,7 +2258,7 @@ mod tests {
     fn dedupes_against_displayed_pending_and_within_the_result() {
         let mut a = loaded(2);
         let now = Now::current();
-        a.cur = 1; // reading elsewhere: results stay pending
+        a.in_post = true; // modal open: results stay pending
         let id = check_id(&a.on_msg(Msg::RefreshTick, now));
         a.on_msg(
             Msg::Check {

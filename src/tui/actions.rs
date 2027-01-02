@@ -473,6 +473,7 @@ impl FeedApp {
             effects.push(Effect::Quit);
             return effects;
         }
+        effects.extend(self.flush_pending_if_ready(now));
         effects.extend(self.prefetch(now));
         effects
     }
