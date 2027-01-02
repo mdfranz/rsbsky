@@ -624,7 +624,6 @@ mod tests {
             Theme::named("dark", true, true),
             Duration::from_secs(30),
             false,
-            false,
             "did:me",
             "me.test",
             State::new(dir.path().join("state.json")),
@@ -1023,7 +1022,6 @@ mod tests {
         let mut p = FeedApp::new_posts(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             State::new(dir2.path().join("state.json")),
@@ -1047,7 +1045,6 @@ mod tests {
                 FeedApp::new_posts(
                     Theme::named("dark", true, true),
                     Duration::from_secs(30),
-                    false,
                     "did:me",
                     "me.test",
                     state,
@@ -1056,7 +1053,6 @@ mod tests {
                 FeedApp::new_feed(
                     Theme::named("dark", true, true),
                     Duration::from_secs(30),
-                    false,
                     false,
                     "did:me",
                     "me.test",

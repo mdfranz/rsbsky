@@ -18,7 +18,7 @@ async fn run_cli(pds_url: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (O
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("BSKYBAN_THEME")
-        .env_remove("BSKYBAN_FANCY")
+        .env_remove("BSKYBAN_BORING")
         .env("BSKY_HANDLE", "me.test")
         .env("BSKY_APP_PASSWORD", "pw")
         .env("BSKY_PDS", pds_url)

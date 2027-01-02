@@ -21,7 +21,6 @@ pub struct FeedOptions {
     pub theme: &'static str,
     /// Background check interval; zero turns checking off.
     pub refresh: Duration,
-    pub fancy: bool,
     pub motion: bool,
     /// Timeline pages (100 posts each) to scan for repost authors.
     pub pages: usize,
@@ -46,7 +45,6 @@ pub struct PostsOptions {
     pub theme: &'static str,
     /// Background check interval; zero turns checking off.
     pub refresh: Duration,
-    pub fancy: bool,
     pub motion: bool,
     /// Optional fallback browser command from `config.json`.
     pub browser: Option<String>,
@@ -58,7 +56,6 @@ pub async fn run_feed(app: App, opts: FeedOptions) -> std::io::Result<()> {
     let mut feed = FeedApp::new_feed(
         theme::active(opts.theme),
         opts.refresh,
-        opts.fancy,
         opts.backlog,
         &app.client.did,
         &app.client.handle,
@@ -112,7 +109,6 @@ pub async fn run_posts(app: App, opts: PostsOptions) -> std::io::Result<()> {
     let mut posts = FeedApp::new_posts(
         theme::active(opts.theme),
         opts.refresh,
-        opts.fancy,
         &app.client.did,
         &app.client.handle,
         app.state,

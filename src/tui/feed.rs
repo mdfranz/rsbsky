@@ -28,8 +28,8 @@ use crate::termtext::{clip, collapse_ws};
 pub const PAGE_SIZE: usize = 50;
 /// How many pages one background check reads while looking for the overlap with what is shown.
 pub const CHECK_PAGES: usize = 4;
-/// How long a newly inserted post stays highlighted in fancy mode.
-pub const FRESH_FOR: Duration = Duration::from_secs(2);
+/// How long a newly inserted post stays highlighted by default (disabled by `--boring` or `BSKYBAN_MOTION=0`).
+pub const FRESH_FOR: Duration = Duration::from_secs(1);
 /// How long a freshly liked post's heart pulses bright before settling to its normal colour.
 pub const LIKE_PULSE_FOR: Duration = Duration::from_millis(300);
 /// Redraw interval while a highlight fades.
@@ -123,7 +123,7 @@ pub enum Msg {
     },
     /// The refresh timer fired.
     RefreshTick,
-    /// The fancy-mode animation timer fired.
+    /// The animation timer fired.
     AnimTick,
     /// A transient status message reached its dim or clear deadline.
     StatusTick,
@@ -285,8 +285,7 @@ pub struct FeedApp {
     pub loading: bool,
 
     pub theme: Theme,
-    pub fancy: bool,
-    /// Whether UI animations are enabled (disabled by `BSKYBAN_MOTION=0`).
+    /// Whether UI animations are enabled (disabled by `--boring` or `BSKYBAN_MOTION=0`).
     pub motion: bool,
     /// Background check interval; zero turns checking off.
     pub refresh: Duration,
@@ -329,6 +328,8 @@ pub struct FeedApp {
 
     // States that block automatic insertion once later phases add them (detail view,
     // composer, busy actions). Always false in Phase 2, but already consulted.
+    /// Whether the `?` keybinding help overlay is open.
+    pub show_help: bool,
     pub in_post: bool,
     pub composing: bool,
     /// Short commit hash shown on the title row; empty in tests and builds without git.
@@ -379,19 +380,17 @@ impl FeedApp {
     pub fn new(
         theme: Theme,
         refresh: Duration,
-        fancy: bool,
         me_did: &str,
         me_handle: &str,
         state: State,
     ) -> Self {
-        Self::new_feed(theme, refresh, fancy, false, me_did, me_handle, state)
+        Self::new_feed(theme, refresh, false, me_did, me_handle, state)
     }
 
     /// Creates a multi-tab `feed` TUI (`Following` + `Reposts`).
     pub fn new_feed(
         theme: Theme,
         refresh: Duration,
-        fancy: bool,
         backlog: bool,
         me_did: &str,
         me_handle: &str,
@@ -410,7 +409,6 @@ impl FeedApp {
             idx: 0,
             loading: true,
             theme,
-            fancy,
             motion: true,
             refresh,
             me_did: me_did.into(),
@@ -436,6 +434,7 @@ impl FeedApp {
             fresh: HashMap::new(),
             like_pulses: HashMap::new(),
             animating: false,
+            show_help: false,
             in_post: false,
             composing: false,
             commit: "",
@@ -478,15 +477,7 @@ impl FeedApp {
         me_handle: &str,
         state: State,
     ) -> Self {
-        let mut app = Self::new_feed(
-            theme,
-            Duration::ZERO,
-            false,
-            backlog,
-            me_did,
-            me_handle,
-            state,
-        );
+        let mut app = Self::new_feed(theme, Duration::ZERO, backlog, me_did, me_handle, state);
         app.mode = Mode::Review;
         app.title = "review";
         app.cand_label = "New followers";
@@ -500,12 +491,11 @@ impl FeedApp {
     pub fn new_posts(
         theme: Theme,
         refresh: Duration,
-        fancy: bool,
         me_did: &str,
         me_handle: &str,
         state: State,
     ) -> Self {
-        let mut app = Self::new_feed(theme, refresh, fancy, false, me_did, me_handle, state);
+        let mut app = Self::new_feed(theme, refresh, false, me_did, me_handle, state);
         app.mode = Mode::Posts;
         app.title = "posts";
         app.tabs = vec![TabId::Following];
@@ -670,9 +660,15 @@ impl FeedApp {
             return if self.err.is_some() {
                 vec!["R retry".into(), "esc back".into()]
             } else {
-                ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
-                    .map(String::from)
-                    .to_vec()
+                [
+                    "← → move",
+                    "↑ ↓ scroll",
+                    "enter open profile",
+                    "esc back",
+                    "? help",
+                ]
+                .map(String::from)
+                .to_vec()
             };
         }
         if self.pending.is_some() {
@@ -695,53 +691,64 @@ impl FeedApp {
             };
         }
         let mut items: Vec<&str> = if self.active() == TabId::Candidates {
-            vec![
-                "← → move",
-                "↑ ↓ scroll",
-                "b block",
-                "f follow",
-                "k keep",
-                "s skip",
-                "u unfollow",
-                "U undo",
-            ]
+            if self.tabs.len() > 1 {
+                vec![
+                    "← → move",
+                    "↑ ↓ scroll",
+                    "b/f/k/s decide",
+                    "tab switch",
+                    "? help",
+                    "q quit",
+                ]
+            } else {
+                vec![
+                    "← → move",
+                    "↑ ↓ scroll",
+                    "b/f/k/s decide",
+                    "U undo",
+                    "F following",
+                    "? help",
+                    "q quit",
+                ]
+            }
         } else if self.in_post {
-            vec![
-                "← → prev/next",
-                "↑ ↓ scroll",
-                "esc back",
-                "b block",
-                "f follow",
-                "k keep",
-                "u unfollow",
-                "U undo",
-            ]
+            if self.mode == Mode::Posts {
+                let mut v = vec!["← → prev/next", "↑ ↓ scroll", "esc back", "o open"];
+                if self.own_item().is_some() {
+                    v.push("d delete");
+                }
+                v.extend(["? help", "q quit"]);
+                v
+            } else {
+                vec![
+                    "← → prev/next",
+                    "↑ ↓ scroll",
+                    "esc back",
+                    "o open",
+                    "b/f/k decide",
+                    "? help",
+                    "q quit",
+                ]
+            }
+        } else if self.mode == Mode::Posts {
+            let mut v = vec!["↑ ↓ move", "→ post", "n new post"];
+            if self.own_item().is_some() {
+                v.push("d delete");
+            }
+            v.extend(["R refresh", "? help", "q quit"]);
+            v
         } else {
             vec![
                 "↑ ↓ move",
                 "→ post",
-                "b block",
-                "f follow",
-                "k keep",
-                "u unfollow",
-                "U undo",
+                "b/f/k decide",
+                "tab switch",
+                "R refresh",
+                "? help",
+                "q quit",
             ]
         };
-        if self.tabs.len() > 1 {
-            items.push("tab switch");
-        }
-        if self.has_timeline {
-            if self.own_item().is_some() {
-                items.push("d delete");
-            }
-            items.extend(["r reply", "t share", "h like", "enter/o open link"]);
-            if self.selected().is_some_and(|i| !i.post.images.is_empty()) {
-                items.push("i open images");
-            }
-            items.extend(["n new post", "R refresh"]);
-        }
-        items.extend(["F following", "q quit"]);
-        items.into_iter().map(String::from).collect()
+        items.drain(..).map(String::from).collect()
     }
 
     pub fn hint_lines(&self) -> Vec<String> {
@@ -820,6 +827,7 @@ impl FeedApp {
         self.active() == TabId::Following
             && self.cur == 0
             && self.list_top == 0
+            && !self.show_help
             && !self.in_post
             && !self.composing
             && !self.busy
@@ -999,6 +1007,13 @@ impl FeedApp {
         }
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.show_help {
+            self.show_help = false;
+            if ctrl_c {
+                return self.quit_key();
+            }
+            return Vec::new();
+        }
         if self.picking.is_some() && !ctrl_c {
             return self.pick_key(key.code);
         }
@@ -1026,6 +1041,10 @@ impl FeedApp {
             return Vec::new();
         }
         match key.code {
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                return Vec::new();
+            }
             KeyCode::Char('u') => return self.unfollow_key(&confirm),
             KeyCode::Char('F') => return self.open_follows(),
             KeyCode::Char('n') if self.has_timeline => {
@@ -1265,6 +1284,9 @@ impl FeedApp {
             return effects;
         }
         match code {
+            KeyCode::Char('?') => {
+                self.show_help = true;
+            }
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') => {
                 self.follows = None;
                 self.err = None;
@@ -1438,7 +1460,7 @@ impl FeedApp {
         }
         let at_top = self.cur == 0 && self.list_top == 0 && !self.in_post;
         let mut items = std::mem::take(&mut self.new_posts);
-        if self.fancy && self.motion {
+        if self.motion {
             for it in &items {
                 self.fresh.insert(it.key(), now.mono);
             }
@@ -1821,7 +1843,6 @@ mod tests {
         let mut a = FeedApp::new(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            true,
             "did:me",
             "me.test",
             State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
@@ -2011,7 +2032,7 @@ mod tests {
         assert_eq!(
             eff,
             [Effect::ScheduleAnim],
-            "fancy mode animates the highlight"
+            "motion mode animates the highlight"
         );
         assert!(a.new_posts.is_empty() && !a.checking);
     }
@@ -2360,7 +2381,7 @@ mod tests {
     }
 
     #[test]
-    fn fancy_highlight_fades_over_two_seconds_with_80ms_ticks() {
+    fn new_post_highlight_fades_over_one_second_with_80ms_ticks() {
         let mut a = loaded(2);
         let t0 = Now::current();
         let id = check_id(&a.on_msg(Msg::RefreshTick, t0));
@@ -2376,7 +2397,7 @@ mod tests {
         assert!(a.is_fresh(&key, t0) && a.animating);
         let first = a.fresh_color(&key, t0).unwrap();
         let last = a
-            .fresh_color(&key, t0.plus(Duration::from_millis(1990)))
+            .fresh_color(&key, t0.plus(Duration::from_millis(990)))
             .unwrap();
         assert_ne!(first, last, "colour steps along the ramp");
         assert_eq!(first, a.theme.fresh[0]);
@@ -2387,12 +2408,12 @@ mod tests {
             [Effect::ScheduleAnim]
         );
         assert!(
-            a.on_msg(Msg::AnimTick, t0.plus(Duration::from_millis(2100)))
+            a.on_msg(Msg::AnimTick, t0.plus(Duration::from_millis(1100)))
                 .is_empty()
         );
         assert!(a.fresh.is_empty() && !a.animating);
         assert!(
-            a.fresh_color(&key, t0.plus(Duration::from_secs(3)))
+            a.fresh_color(&key, t0.plus(Duration::from_millis(1100)))
                 .is_none()
         );
     }
@@ -2400,7 +2421,7 @@ mod tests {
     #[test]
     fn plain_mode_does_not_animate() {
         let mut a = loaded(2);
-        a.fancy = false;
+        a.motion = false;
         let now = Now::current();
         let id = check_id(&a.on_msg(Msg::RefreshTick, now));
         assert!(
@@ -2697,19 +2718,10 @@ mod tests {
             [
                 "↑ ↓ move",
                 "→ post",
-                "b block",
-                "f follow",
-                "k keep",
-                "u unfollow",
-                "U undo",
+                "b/f/k decide",
                 "tab switch",
-                "r reply",
-                "t share",
-                "h like",
-                "enter/o open link",
-                "n new post",
                 "R refresh",
-                "F following",
+                "? help",
                 "q quit"
             ]
         );
@@ -2733,9 +2745,7 @@ mod tests {
         let now = Now::current();
         assert!(a.on_key(key(KeyCode::Char('i')), now).is_empty());
         assert_eq!(a.status, "this post has no images");
-        assert!(!a.hint_items().iter().any(|h| h == "i open images"));
         a.items[0].post.images = vec!["https://cdn/1".into(), "https://cdn/2".into()];
-        assert!(a.hint_items().iter().any(|h| h == "i open images"));
         let eff = a.on_key(key(KeyCode::Char('i')), now);
         assert_eq!(
             open_urls(&eff),
@@ -3494,7 +3504,13 @@ mod tests {
         assert!(a.needs_spin());
         assert_eq!(
             a.hint_items(),
-            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+            [
+                "← → move",
+                "↑ ↓ scroll",
+                "enter open profile",
+                "esc back",
+                "? help"
+            ]
         );
         let eff = deliver(&mut a, req, follow_page(3, "more"), now);
         assert_eq!(fetches(&eff), ["did:f0", "did:f1"]);
@@ -3670,7 +3686,13 @@ mod tests {
         assert!(a.err.is_none());
         assert_eq!(
             a.hint_items(),
-            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+            [
+                "← → move",
+                "↑ ↓ scroll",
+                "enter open profile",
+                "esc back",
+                "? help"
+            ]
         );
         // R clears an unrelated error even with no missing profiles or pending pages
         a.on_msg(
@@ -3687,7 +3709,13 @@ mod tests {
         assert!(a.err.is_none());
         assert_eq!(
             a.hint_items(),
-            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+            [
+                "← → move",
+                "↑ ↓ scroll",
+                "enter open profile",
+                "esc back",
+                "? help"
+            ]
         );
         // a page for a browser that was closed and reopened is ignored
         a.on_key(key(KeyCode::Esc), now);
@@ -3828,7 +3856,6 @@ mod tests {
         a.on_key(key(KeyCode::Enter), now);
         assert!(a.picking.is_some());
         a.on_key(key(KeyCode::Esc), now);
-        assert!(a.hint_items().iter().any(|h| h == "i open images"));
         let eff = a.on_key(key(KeyCode::Char('i')), now);
         assert_eq!(open_urls(&eff)[0].0, vec!["https://cdn/c0.jpg"]);
 
@@ -4093,28 +4120,16 @@ mod tests {
                 "← → prev/next",
                 "↑ ↓ scroll",
                 "esc back",
-                "b block",
-                "f follow",
-                "k keep",
-                "u unfollow",
-                "U undo",
-                "tab switch",
-                "r reply",
-                "t share",
-                "h like",
-                "enter/o open link",
-                "n new post",
-                "R refresh",
-                "F following",
+                "o open",
+                "b/f/k decide",
+                "? help",
                 "q quit"
             ]
         );
+        a.width = 80;
+        assert_eq!(a.hint_lines().len(), 1);
         a.in_post = false;
-
-        // Own post shows d delete
-        a.items[0].author.did = "did:me".into();
-        assert!(a.hint_items().iter().any(|h| h == "d delete"));
-        a.items[0].author.did = "did:a0".into();
+        assert_eq!(a.hint_lines().len(), 1);
 
         // Reposts tab
         a.on_key(key(KeyCode::Tab), now);
@@ -4123,24 +4138,13 @@ mod tests {
             [
                 "← → move",
                 "↑ ↓ scroll",
-                "b block",
-                "f follow",
-                "k keep",
-                "s skip",
-                "u unfollow",
-                "U undo",
+                "b/f/k/s decide",
                 "tab switch",
-                "r reply",
-                "t share",
-                "h like",
-                "enter/o open link",
-                "i open images",
-                "n new post",
-                "R refresh",
-                "F following",
+                "? help",
                 "q quit"
             ]
         );
+        assert_eq!(a.hint_lines().len(), 1);
 
         // Compose states
         a.start_compose(None, None);
@@ -4164,18 +4168,25 @@ mod tests {
         ));
         assert_eq!(
             a.hint_items(),
-            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+            [
+                "← → move",
+                "↑ ↓ scroll",
+                "enter open profile",
+                "esc back",
+                "? help"
+            ]
         );
+        assert_eq!(a.hint_lines().len(), 1);
 
         // posts mode (single-tab, with timeline and own post)
         let mut p = FeedApp::new_posts(
             Theme::named("dark", true, true),
             Duration::from_secs(30),
-            false,
             "did:me",
             "me.test",
             State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
         );
+        p.width = 80;
         p.follow_loading = false;
         let mut own = item("own1", "");
         own.author.did = "did:me".into();
@@ -4185,25 +4196,32 @@ mod tests {
             [
                 "↑ ↓ move",
                 "→ post",
-                "b block",
-                "f follow",
-                "k keep",
-                "u unfollow",
-                "U undo",
-                "d delete",
-                "r reply",
-                "t share",
-                "h like",
-                "enter/o open link",
                 "n new post",
+                "d delete",
                 "R refresh",
-                "F following",
+                "? help",
                 "q quit"
             ]
         );
+        assert_eq!(p.hint_lines().len(), 1);
+        p.in_post = true;
+        assert_eq!(
+            p.hint_items(),
+            [
+                "← → prev/next",
+                "↑ ↓ scroll",
+                "esc back",
+                "o open",
+                "d delete",
+                "? help",
+                "q quit"
+            ]
+        );
+        assert_eq!(p.hint_lines().len(), 1);
 
         // review mode (single-tab, no timeline)
         let mut r = review_app(false);
+        r.width = 80;
         r.on_msg(
             Msg::CandidatesLoaded {
                 result: Ok((vec![cand_profile("did:f0", "f0.test")], None)),
@@ -4215,16 +4233,127 @@ mod tests {
             [
                 "← → move",
                 "↑ ↓ scroll",
-                "b block",
-                "f follow",
-                "k keep",
-                "s skip",
-                "u unfollow",
+                "b/f/k/s decide",
                 "U undo",
                 "F following",
+                "? help",
                 "q quit"
             ]
         );
+        assert_eq!(r.hint_lines().len(), 1);
+    }
+
+    #[test]
+    fn help_overlay_opens_blocks_actions_and_closes_on_any_key() {
+        let now = Now::current();
+        let shift_q = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
+
+        // Opens with NONE or SHIFT in Following, detail, Reposts, follows browser, posts, review.
+        let mut a = feed_with_cands();
+        assert!(!a.show_help);
+        assert!(a.on_key(key(KeyCode::Char('?')), now).is_empty());
+        assert!(a.show_help);
+        assert!(!a.reading_top(), "help overlay holds background refresh");
+
+        // Any key closes help without acting.
+        for close_key in [
+            key(KeyCode::Char('q')),
+            key(KeyCode::Char('b')),
+            key(KeyCode::Down),
+            key(KeyCode::Esc),
+            key(KeyCode::Char('?')),
+            key(KeyCode::Enter),
+        ] {
+            a.show_help = true;
+            let eff = a.on_key(close_key, now);
+            assert!(eff.is_empty(), "{close_key:?} should not act");
+            assert!(!a.show_help, "{close_key:?} should close help");
+            assert_eq!(a.cur, 0);
+        }
+
+        // Ctrl+C closes help and quits.
+        a.show_help = true;
+        let eff = a.on_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            now,
+        );
+        assert!(!a.show_help);
+        assert_eq!(eff, [Effect::Quit]);
+
+        // Opens with SHIFT modifier in detail view, Reposts tab, and follows browser.
+        a.in_post = true;
+        assert!(a.on_key(shift_q, now).is_empty());
+        assert!(a.show_help);
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.show_help && a.in_post);
+        a.in_post = false;
+
+        a.on_key(key(KeyCode::Tab), now);
+        assert!(a.on_key(shift_q, now).is_empty());
+        assert!(a.show_help);
+        a.on_key(key(KeyCode::Char('s')), now);
+        assert!(!a.show_help && a.idx == 0);
+
+        a.on_key(key(KeyCode::Char('F')), now);
+        assert!(a.on_key(shift_q, now).is_empty());
+        assert!(a.show_help);
+        a.on_key(key(KeyCode::Char('q')), now);
+        assert!(!a.show_help && a.follows.is_some());
+        a.on_key(key(KeyCode::Esc), now);
+
+        // `?` types normally in composer and does not open help.
+        a.start_compose(None, None);
+        assert!(a.on_key(shift_q, now).is_empty());
+        assert!(!a.show_help);
+        assert_eq!(a.input.value, "?");
+        a.composing = false;
+
+        // `?` does not open help while busy, picking, or pending save.
+        a.busy = true;
+        a.on_key(key(KeyCode::Char('?')), now);
+        assert!(!a.show_help);
+        a.busy = false;
+
+        a.picking = Some(vec![PickLink {
+            label: "x".into(),
+            url: "https://example.com".into(),
+        }]);
+        a.on_key(key(KeyCode::Char('?')), now);
+        assert!(!a.show_help);
+        a.picking = None;
+
+        a.pending = Some(ActMsg {
+            undo: UndoEntry {
+                tab: TabId::Following,
+                idx: 0,
+                profile: a.items[0].author.clone(),
+                decision: "kept".into(),
+                record: String::new(),
+                prev: None,
+            },
+            is_undo: false,
+            is_unfollow: false,
+            new_uri: String::new(),
+            lifted: false,
+            err: None,
+        });
+        a.on_key(key(KeyCode::Char('?')), now);
+        assert!(!a.show_help);
+        a.pending = None;
+
+        // Opens in review and posts modes.
+        let mut r = review_app(false);
+        r.on_key(key(KeyCode::Char('?')), now);
+        assert!(r.show_help);
+        let mut p = FeedApp::new_posts(
+            Theme::named("dark", true, true),
+            Duration::from_secs(30),
+            "did:me",
+            "me.test",
+            State::new(tempfile::tempdir().unwrap().keep().join("state.json")),
+        );
+        p.on_key(key(KeyCode::Char('?')), now);
+        assert!(p.show_help);
     }
 
     // ---------------------------------------------------------------- Phase 5: request IDs, TTL & wrap cache
@@ -4803,7 +4932,13 @@ mod tests {
         assert!(a.err.is_none());
         assert_eq!(
             a.hint_items(),
-            ["← → move", "↑ ↓ scroll", "enter open profile", "esc back"]
+            [
+                "← → move",
+                "↑ ↓ scroll",
+                "enter open profile",
+                "esc back",
+                "? help"
+            ]
         );
     }
 

@@ -4,14 +4,14 @@ A Rust/Ratatui port of [bskyban](../bskyban): review Bluesky followers, browse y
 Built incrementally (see `plan.md`); same environment variables and state/audit files as the Go tool.
 
 Working today (Phases 0-6):
-- `rsbsky` / `rsbsky feed [--pages N] [--backlog] [--refresh 30s] [--fancy] [--theme T]` opens the multi-tab TUI (`Following` + `Reposts`, switch with `Tab`): timeline browsing (`↑ ↓ PgUp PgDn Home End`, `→` post detail with profile stats and 25 recent posts, `← →` prev/next, `↑ ↓`/`PgUp PgDn` scroll, `Enter`/`o` link picker, `i` images, `R` refresh), composing and post interactions (`n` new post, `r` reply, `t` share/quote/repost, `h` like/unlike, `d` delete own post), moderation (`b f k` block/follow/keep, `s` skip on Reposts, `u` unfollow, `U` undo), two-panel `F` follows browser (`← → h l` move, `↑ ↓` scroll, `Enter`/`o` open profile, `R` retry, `q`/`Esc` close), and `q` quit.
-- `rsbsky review [--since N] [--backlog] [--theme T]` walks through new followers one at a time (`h`/`l`/`←`/`→`, `b f k s u U`, `F`, `q`).
-- `rsbsky posts [--refresh 30s] [--fancy] [--theme T]` opens the single-tab TUI for your own posts and replies (with `n`/`r`/`t`/`h`/`d` and `R` refresh); `rsbsky posts --list|--json [-n N]` prints them without opening the TUI.
+- `rsbsky` / `rsbsky feed [--pages N] [--backlog] [--refresh 30s] [--boring] [--theme T]` opens the multi-tab TUI (`Following` + `Reposts`, switch with `Tab`): timeline browsing (`↑ ↓ PgUp PgDn Home End`, `→` post detail with profile stats and 25 recent posts, `← →` prev/next, `↑ ↓`/`PgUp PgDn` scroll, `Enter`/`o` link picker, `i` images, `R` refresh), composing and post interactions (`n` new post, `r` reply, `t` share/quote/repost, `h` like/unlike, `d` delete own post), moderation (`b f k` block/follow/keep, `s` skip on Reposts, `u` unfollow, `U` undo), two-panel `F` follows browser (`← → h l` move, `↑ ↓` scroll, `Enter`/`o` open profile, `R` retry, `q`/`Esc` close), `?` help overlay, and `q` quit.
+- `rsbsky review [--since N] [--backlog] [--boring] [--theme T]` walks through new followers one at a time (`h`/`l`/`←`/`→`, `b f k s u U`, `F`, `?`, `q`).
+- `rsbsky posts [--refresh 30s] [--boring] [--theme T]` opens the single-tab TUI for your own posts and replies (with `n`/`r`/`t`/`h`/`d`, `R` refresh, and `?` help); `rsbsky posts --list|--json [-n N]` prints them without opening the TUI.
 - `rsbsky themes` previews themes, and `rsbsky feed --list [--json] [--pages N] [--backlog]` prints repost authors without opening the TUI.
 - Headless: `timeline [--author ACTOR]... [--since DUR|RFC3339] [-n N] [--json] [--no-reposts] [--no-replies] [--has-links] [--links]`, `log`, `list`, `baseline`, `show`, `block|unblock|follow|unfollow|keep [--dry-run]`, `posts --list|--json [-n N]`, `post|delete-post|like|unlike [--dry-run]`.
 The TUI title row and `--version` show the short commit (`+` marks uncommitted changes).
 The mouse wheel scrolls in the TUI on terminals that support alternate scroll mode; text selection and link clicks are unaffected.
-Transient status messages dim and clear automatically; set `BSKYBAN_MOTION=0` to disable animations.
+Transient status messages dim and clear automatically, and newly inserted posts fade over 1 second by default. The footer fits one row at 80 columns (`?` opens the full keybinding overlay), and overflowing post panels show a thin scrollbar beside the panel. Pass `--boring` (or set `BSKYBAN_BORING=1`) to disable fancy highlights and animations, or set `BSKYBAN_MOTION=0` to disable animations.
 All CLI commands and TUI views from Phases 0-6 are implemented (no temporary command stubs remain); see `docs/compat.md` for details.
 
 ```
@@ -31,7 +31,7 @@ rsbsky config path         # prints config.json location
 rsbsky config clear        # deletes config.json and any stored password
 ```
 
-You can also pass flags to `rsbsky config set` (`--handle`, `--pds`, `--theme`, `--fancy`, `--motion`, `--state`, `--audit`, `--browser`, `--password`, `--password-stdin`, `--unset <key>`).
+You can also pass flags to `rsbsky config set` (`--handle`, `--pds`, `--theme`, `--boring`, `--motion`, `--state`, `--audit`, `--browser`, `--password`, `--password-stdin`, `--unset <key>`).
 Precedence is always: **CLI flags > environment variables > `config.json` / Windows Credential Manager > defaults**.
 
 ## Optional observability (Logfire)

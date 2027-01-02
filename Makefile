@@ -12,7 +12,7 @@ build: ## debug build
 release: ## optimised build: target/release/rsbsky
 	cargo build --release
 
-run: ## launch the feed TUI (ARGS="--refresh 0 --fancy")
+run: ## launch the feed TUI (ARGS="--refresh 0")
 	cargo run -- $(ARGS)
 
 test: ## unit, wiremock, compat-matrix and terminal-bytes tests

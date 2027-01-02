@@ -225,12 +225,12 @@ def main():
     class Flip(list):
         pass
     e.pds.routes = [r for r in e.pds.routes]
-    start(e, "%s --refresh 10s --fancy" % binp)
+    start(e, "%s --refresh 10s" % binp)
     wait_for(lambda: "User 0" in screen())
     e.pds.routes.insert(0, tl([new] + first[0]["body"]["feed"], limit="50"))
     check("background refresh inserts the new post at the top while reading the top", wait_for(lambda: "Fresh Face" in screen(), 16), screen())
     check("...and says so", "1 new post" in screen(), screen())
-    check("fancy mode tags the new post", "new" in screen().split("Fresh Face")[1].splitlines()[0], screen())
+    check("new-post fade tags the new post by default", "new" in screen().split("Fresh Face")[1].splitlines()[0], screen())
     e.pds.routes.insert(0, tl([entry("fresh2", prof("did:f2", "f2.test", "Second Fresh"), "another", created="{AGO:30s}"), new] + first[0]["body"]["feed"], limit="50"))
     tmux("send-keys", "-t", "t", "Down", "Down")
     check("while reading elsewhere a new post is held: header shows (+1 new)", wait_for(lambda: "(+1 new)" in screen().splitlines()[0], 16), screen())
@@ -331,7 +331,11 @@ def main():
     open(log, "w").close()
     start(e, binp, w=120, h=32)
     wait_for(lambda: "pics" in screen())
-    check("hint bar offers i for posts with images", "i open images" in screen(), screen())
+    check("footer shows ? help", "? help" in screen(), screen())
+    tmux("send-keys", "-t", "t", "?")
+    check("? opens the help overlay", wait_for(lambda: "Help" in screen() and "Press any key to close" in screen()), screen())
+    tmux("send-keys", "-t", "t", "q")
+    check("any key closes help without quitting", wait_for(lambda: "Press any key to close" not in screen()) and "EXIT" not in screen(), screen())
     tmux("send-keys", "-t", "t", "i")
     check("i opens each image URL in the browser", wait_for(lambda: sorted(open(log).read().split()) == ["https://cdn/1.jpg", "https://cdn/2.jpg"]), open(log).read())
     check("...and reports it", wait_for(lambda: "opened 2 image(s) in your browser" in screen()), screen())
@@ -514,7 +518,7 @@ def main():
     check("multi-tab header shows Following and Reposts (1)", "Following" in screen().splitlines()[0] and "Reposts (1)" in screen().splitlines()[0], screen())
     tmux("send-keys", "-t", "t", "Tab")
     check("Tab opens Reposts tab with context and hints", wait_for(lambda: "Reposted by @r1.test" in screen() and "Reposted post" in screen() and "1 of 1" in screen() and "Account age" in screen() and "Recent posts" in screen()), screen())
-    check("Reposts hints show s skip and tab switch", "s skip" in screen() and "tab switch" in screen(), screen())
+    check("Reposts hints show decide, tab switch and ? help", "b/f/k/s decide" in screen() and "tab switch" in screen() and "? help" in screen(), screen())
     e.pds.routes.insert(0, tl([fresh_rep, base_norm, base_rep], limit="50"))
     check("refresh merges new repost candidate without moving selection", wait_for(lambda: "Reposts (2)" in screen().splitlines()[0] and "1 of 2" in screen() and "User Three" in screen(), 16), screen())
     tmux("send-keys", "-t", "t", "s")
@@ -559,7 +563,7 @@ def main():
     start(e, "%s review" % binp, w=110, h=30)
     check("review shows single-tab header and first follower", wait_for(lambda: screen().splitlines()[0].startswith("rsbsky review") and "1 of 3" in screen() and "Rev Zero" in screen() and "Recent posts" in screen()), screen())
     s = screen()
-    check("review hints omit tab switch and R refresh", "s skip" in s and "tab switch" not in s and "R refresh" not in s, s)
+    check("review hints omit tab switch and R refresh", "b/f/k/s decide" in s and "? help" in s and "tab switch" not in s and "R refresh" not in s, s)
     tmux("send-keys", "-t", "t", "l")
     check("review l advances to second follower", wait_for(lambda: "2 of 3" in screen() and "Rev One" in screen()), screen())
     tmux("send-keys", "-t", "t", "h")
@@ -648,7 +652,7 @@ def main():
     ]
     e = Env(p6_routes)
     start(e, "%s --refresh 0" % binp, w=110, h=30)
-    check("Phase 6 feed loads with write/interaction hints", wait_for(lambda: "User Zero" in screen() and "r reply" in screen() and "t share" in screen() and "h like" in screen() and "n new post" in screen()), screen())
+    check("Phase 6 feed loads with short footer hints", wait_for(lambda: "User Zero" in screen() and "b/f/k decide" in screen() and "? help" in screen() and "q quit" in screen()), screen())
 
     # n: compose new post with link facet
     tmux("send-keys", "-t", "t", "n")
@@ -699,7 +703,7 @@ def main():
     tmux("send-keys", "-t", "t", "d")
     check("d refuses to delete another author's post", wait_for(lambda: "you can only delete your own posts" in screen()), screen())
     tmux("send-keys", "-t", "t", "Down")
-    check("selecting own post shows d delete hint", wait_for(lambda: "d delete" in screen() and re.search(r"^▸ .*Me ", screen(), re.M) is not None), screen())
+    check("selecting own post shows Me selected", wait_for(lambda: re.search(r"^▸ .*Me ", screen(), re.M) is not None), screen())
     tmux("send-keys", "-t", "t", "d")
     check("first d asks confirmation", wait_for(lambda: "Press d again to delete this post." in screen()), screen())
     tmux("send-keys", "-t", "t", "d")

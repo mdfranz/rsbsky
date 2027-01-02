@@ -4,7 +4,8 @@
 
 ## Contract
 Preserved: environment variables (`BSKY_HANDLE`, `BSKY_APP_PASSWORD`, `BSKY_PDS`, `BSKYBAN_STATE`,
-`BSKYBAN_AUDIT`, `XDG_STATE_HOME` if absolute, `BSKYBAN_FANCY`, `BSKYBAN_THEME`, `BROWSER`, `NO_COLOR`),
+`BSKYBAN_AUDIT`, `XDG_STATE_HOME` if absolute, `BSKYBAN_THEME`, `BROWSER`, `NO_COLOR`),
+(with `BSKYBAN_BORING` replacing Go's `BSKYBAN_FANCY`; see below),
 command names, flag names/defaults/bounds, exit codes (0/1/2), `state.json` / `audit.jsonl` formats,
 stdout of `feed --list [--json]`, and the request sequence sent to the PDS.
 
@@ -45,8 +46,8 @@ python3 scripts/compat.py diff    --go-bin ./bskyban --bin target/debug/rsbsky  
 ## Phase 2 notes
 Implemented: `rsbsky` / `rsbsky feed` Following view (list with up to 3 text lines, quote, repost/reply tags,
 age as an OSC 8 link, key-hint bar, load-more near the end), keys `↑ ↓ PgUp PgDn Home End R q Ctrl+C`,
-background refresh (`--refresh`, up to 4 pages, overlap/gap logic, hold with `(+N new)`), `--fancy` /
-`BSKYBAN_FANCY`, `--theme` / `BSKYBAN_THEME` / `NO_COLOR`, `themes`, and the audit writer for refresh failures.
+background refresh (`--refresh`, up to 4 pages, overlap/gap logic, hold with `(+N new)`), `--boring` /
+`BSKYBAN_BORING` (replacing Go's `--fancy` / `BSKYBAN_FANCY`), `--theme` / `BSKYBAN_THEME` / `NO_COLOR`, `themes`, and the audit writer for refresh failures.
 
 - **Hyperlinks:** link targets stay out of ratatui's cell buffer; a post-draw pass (`src/tui/links.rs`) re-prints
   the link cells wrapped in OSC 8 every frame and re-prints cells that stopped being links as plain text.
@@ -108,9 +109,9 @@ OS error wording in save failures differs ("Is a directory (os error 21)"); `log
 durations plus the `Nd` day form (no fractional hours).
 
 ## Phase 5 notes
-- **Multi-tab `feed` (`Following` + `Reposts`):** `rsbsky` / `rsbsky feed [--pages N] [--backlog] [--refresh D] [--fancy] [--theme T]` opens with a shared page-1 startup fetch (`limit=100`, matching Go `4e32a71`), displays `bskyban   Following (+N new)   Reposts (N)` with the active tab underlined and inactive tab dim, switches tabs with `Tab`, and merges newly reposted authors during background refreshes without moving the Reposts cursor. Decisions on the Reposts tab support `b`/`f`/`k`/`s`/`u`/`U`, auto-advance to the next candidate, audit as `source: tui:reposts` with `via` listing every reposter, and keep undo history scoped to the active tab.
+- **Multi-tab `feed` (`Following` + `Reposts`):** `rsbsky` / `rsbsky feed [--pages N] [--backlog] [--refresh D] [--boring] [--theme T]` opens with a shared page-1 startup fetch (`limit=100`, matching Go `4e32a71`), displays `bskyban   Following (+N new)   Reposts (N)` with the active tab underlined and inactive tab dim, switches tabs with `Tab`, and merges newly reposted authors during background refreshes without moving the Reposts cursor. Decisions on the Reposts tab support `b`/`f`/`k`/`s`/`u`/`U`, auto-advance to the next candidate, audit as `source: tui:reposts` with `via` listing every reposter, and keep undo history scoped to the active tab.
 - **`review` TUI:** `rsbsky review [--since N] [--backlog] [--theme T]` opens the single-tab `bskyban review` view walking through new followers (`h`/`l`/`←`/`→`/`Home`/`End` navigate, `↑`/`↓`/`PgUp`/`PgDn` scroll, `b`/`f`/`k`/`s`/`u`/`U` decide with `source: tui:review`, `F` browses who they follow, `q`/`Ctrl+C` quit, and read-only state directories keep pending saves retryable with `r`).
-- **Two-panel `F` follows browser:** shows `bskyban   Accounts followed by @handle` (+ `[pct%]`), profile panel left (`N of M[+]`), recent posts right, `←`/`→`/`h`/`l`/`Home`/`End` navigation (auto-loading the next page when near the end), `↑`/`↓`/`PgUp`/`PgDn` scrolling, `R` retry (follows pages, prefetched profiles/posts, and failed TTL refreshes), `Enter`/`o` open profile, and `q`/`Esc`/`Backspace` close.
+- **Two-panel `F` follows browser:** shows `bskyban   Accounts followed by @handle` (with panel scrollbar on overflow), profile panel left (`N of M[+]`), recent posts right, `←`/`→`/`h`/`l`/`Home`/`End` navigation (auto-loading the next page when near the end), `↑`/`↓`/`PgUp`/`PgDn` scrolling, `R` retry (follows pages, prefetched profiles/posts, and failed TTL refreshes), `Enter`/`o` open profile, and `q`/`Esc`/`Backspace` close.
 - **Locked state writes (`src/store/state.rs`):** `set`, `put`, `delete`, and `put_missing` acquire an exclusive OS lock on `<state_path>.lock` (`0600`), reload `state.json`, write a unique temp file (`.<name>-<pid>-<seq>`, `0600`), and rename into place; `delete` skips writing when the DID is absent, `baseline` uses `put_missing` (does not overwrite concurrent decisions; stdout/audit count reports newly inserted entries), and a malformed `state.json` fails mutations without overwriting the file (matching Go `2b32f1e` and `d7198d8`).
 - **Request IDs, 5-minute TTL cache & wrap cache:** per-DID `profile_req_ids`/`posts_req_ids` drop stale responses; `profile_at`/`posts_at` refresh loaded entries after 5 minutes without clearing what is on screen; `post_clips` caches wrapped post lines per rendered field and width and clears on width change.
 - **Selected-row contrast:** `dark`, `light`, and `auto` use paired ANSI-256 `sel_fg`/`sel_bg` colors; `dracula` and `catppuccin` apply heading foreground on handles and `· written` tags for readability.
@@ -119,7 +120,7 @@ durations plus the `Nd` day form (no fractional hours).
 
 ## Phase 6 notes
 - **Headless commands (`src/commands.rs`, `src/bsky/records.rs`):** `posts --list/--json [-n N]` paginates `getAuthorFeed` (`posts_with_replies`, skipping reposts, including past repost-only pages), `post [--dry-run] <text>|-` validates the 300-grapheme limit and builds UTF-8 byte-offset link facets, `delete-post [--dry-run] <post>...` validates ownership before deleting, and `like`/`unlike [--dry-run] <post>...` inspect viewer state via `getPosts` before creating/deleting like records.
-- **Interactive `posts` TUI (`rsbsky posts [--refresh 30s] [--fancy] [--theme T]`):** single-tab `rsbsky posts` view with `(+N new)` refresh indicator, `⚠ refresh failed` header warning, `loading timeline…` / `Your timeline is empty.` states, and TTY check + theme validation matching `feed`/`review`.
+- **Interactive `posts` TUI (`rsbsky posts [--refresh 30s] [--boring] [--theme T]`):** single-tab `rsbsky posts` view with `(+N new)` refresh indicator, `⚠ refresh failed` header warning, `loading timeline…` / `Your timeline is empty.` states, and TTY check + theme validation matching `feed`/`review`.
 - **Compose, reply, share, like/unlike, and delete (`src/tui/compose.rs`, `src/tui/render.rs`):**
   - `ComposeInput`: extended-grapheme-safe editor (`Left`/`Right`/`Home`/`End`/`Backspace`/`Delete`, `Ctrl+A`/`E`/`U`/`K`/`W`), horizontal cursor windowing, live `N/300` grapheme counter, and bracketed paste (`EnableBracketedPaste`/`DisableBracketedPaste`, `Event::Paste` -> `Msg::Paste`, flattening `\r\n`/`\r`/`\n`/`\t` to spaces and stripping ANSI/control chars).
   - `n` new post, `r` reply (root/parent threading), `t` share (quote post when non-empty, plain repost on blank Enter with duplicate-repost guard), `h` like/unlike (updates all cached copies), and `d` delete own post (two-press confirmation; rejects other authors' posts).
@@ -133,7 +134,13 @@ Unlike Go, the TUI asks for alternate scroll mode (`ESC[?1007h`), so the wheel s
 The TUI says `rsbsky` where Go says `bskyban`, and shows the short build commit at the right edge (`+` for uncommitted changes). State paths and `BSKYBAN_*` variables keep their names.
 
 ## Status messages & motion
-Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Setting `BSKYBAN_MOTION=0` turns off UI animations: status messages clear after 3 seconds without dimming, and the `--fancy` new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `BSKYBAN_MOTION=0` and `NO_COLOR`).
+Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Newly inserted posts highlight and fade over 1 second by default (Go kept this behind `--fancy` at 2 seconds). `--fancy` / `BSKYBAN_FANCY` have been removed and replaced by `--boring` / `BSKYBAN_BORING=1` (and `config.json`'s `boring` key), which disables fancy highlights and animations. Setting `BSKYBAN_MOTION=0` also turns off UI animations: status messages clear after 3 seconds without dimming, and the new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `--boring`, `BSKYBAN_MOTION=0`, and `NO_COLOR`).
+
+## Footer hints & `?` help overlay
+Unlike Go, each main view shows a short footer that fits one row at 80 columns and ends with `? help`. Pressing `?` opens a plain centered overlay listing every key grouped by function; any key closes it without acting (`Ctrl+C` closes and quits), and `?` types normally in the composer. Save-retry, link-picker, and composer hints remain visible in full.
+
+## Panel scrollbar
+Unlike Go, overflowing right-hand/posts panels draw a one-column scrollbar (`┃` bold thumb, `│` dim track) instead of `[pct%]` in the title row. Side by side, it sits in the 4-column gap between panels (column `lw + 2`); when stacked on narrow terminals, it sits in the rightmost column beside the posts section only (leaving a blank gap column so text and links never overlap).
 
 ## `rsbsky`-specific additions
 - **`rsbsky timeline [--author ACTOR]... [--since DUR|RFC3339] [-n N] [--json] [--no-reposts] [--no-replies] [--has-links] [--links]`:** a read-only headless command that exports posts from your home (`Following`) timeline—or from one or more specific accounts via `app.bsky.feed.getAuthorFeed` when `--author` is passed—as plain text or compact JSON Lines for scripting and summarization (ignores `BSKYBAN_THEME` and never writes `state.json` or `audit.jsonl`). JSONL entries include a deduplicated `links` array of external article URLs (from link cards, inline text, and quoted posts); `--has-links` filters to posts with external URLs, and `--links` prints only deduplicated external URLs. `rsbsky feed --list [--json]` remains strictly Go-compatible (repost candidates only).
