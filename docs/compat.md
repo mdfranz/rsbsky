@@ -54,7 +54,8 @@ background refresh (`--refresh`, up to 4 pages, overlap/gap logic, hold with `(+
   Off when `TERM` is `dumb` or `linux`.
 - **No terminal queries:** startup never sends `ESC[6n`; a terminal that does not answer cannot stall it.
 - **Differences from Go:** the hint bar lists only keys that work today; adaptive colours guess the background from `COLORFGBG`
-  (default dark) instead of asking the terminal; a failed manual `R` clears the "checking…" status;
+  (default dark) instead of asking the terminal; unselected list-view post bodies render in normal foreground rather than dim
+  so prose stands out from metadata; a failed manual `R` clears the "checking…" status;
   without a terminal `feed` exits 1 after login with its own wording (Go: "could not open a new TTY").
 - **Checks:** unit tests (state machine, layout snapshots, link bytes), wiremock tests for the check loop,
   `scripts/tui_check.py` (tmux + raw pty: restore after quit/Ctrl+C/SIGTERM/panic/slow HTTP, resize,
