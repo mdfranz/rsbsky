@@ -149,6 +149,9 @@ Unlike Go, overflowing right-hand/posts panels draw a one-column scrollbar (`┃
 ## List post wrap width
 Unlike Go, wrapped post prose and quoted text in the list views are capped at 90 columns on wide terminals for readability. Narrow terminals (`<= 90` columns) are unaffected, and the wrap cache still clears on width changes.
 
+## List headers & Recent posts separators
+Unlike Go, long repost/reply headers in the list view split their `↻ reposted by … · written … ↳ replying to …` metadata onto a second indented line whenever keeping it inline would truncate the author name/handle (keeping `♥`, `new`, and decision tags on the author line). In the detail view's `Recent posts` section, consecutive posts are separated by a dim horizontal rule (`─`) so multi-paragraph posts remain visually distinct.
+
 ## `rsbsky`-specific additions
 - **`rsbsky timeline [--author ACTOR]... [--since DUR|RFC3339] [-n N] [--json] [--no-reposts] [--no-replies] [--has-links] [--links]`:** a read-only headless command that exports posts from your home (`Following`) timeline—or from one or more specific accounts via `app.bsky.feed.getAuthorFeed` when `--author` is passed—as plain text or compact JSON Lines for scripting and summarization (ignores `BSKYBAN_THEME` and never writes `state.json` or `audit.jsonl`). JSONL entries include a deduplicated `links` array of external article URLs (from link cards, inline text, and quoted posts); `--has-links` filters to posts with external URLs, and `--links` prints only deduplicated external URLs. `rsbsky feed --list [--json]` remains strictly Go-compatible (repost candidates only).
 

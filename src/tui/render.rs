@@ -81,38 +81,60 @@ impl FeedApp {
         let who = format!("{} (@{})", name, it.author.handle);
 
         let heading_plain = th.heading_style().remove_modifier(Modifier::BOLD);
-        let mut tags: Vec<(String, Style)> = Vec::new();
-        let mut written_idx = None;
+        struct Tag {
+            text: String,
+            style: Style,
+            context: bool,
+            written: bool,
+            heart: bool,
+        }
+        let mut tags: Vec<Tag> = Vec::new();
         if !it.by.is_empty() {
-            tags.push((format!("↻ reposted by @{}", it.by), th.accent_style()));
+            tags.push(Tag {
+                text: format!("↻ reposted by @{}", it.by),
+                style: th.accent_style(),
+                context: true,
+                written: false,
+                heart: false,
+            });
             let posted = age_of(&it.post.created_at, now);
             if !it.reposted_at.is_empty() && posted != age {
-                written_idx = Some(tags.len());
-                tags.push((
-                    format!("· written {posted} ago"),
-                    heading_plain.add_modifier(Modifier::ITALIC),
-                ));
+                tags.push(Tag {
+                    text: format!("· written {posted} ago"),
+                    style: heading_plain.add_modifier(Modifier::ITALIC),
+                    context: true,
+                    written: true,
+                    heart: false,
+                });
             }
         }
         if it.post.reply {
-            if it.post.parent_handle.is_empty() {
-                tags.push(("reply".into(), th.dim_style()));
+            let text = if it.post.parent_handle.is_empty() {
+                "reply".into()
             } else {
-                tags.push((
-                    format!("↳ replying to @{}", it.post.parent_handle),
-                    th.dim_style(),
-                ));
-            }
+                format!("↳ replying to @{}", it.post.parent_handle)
+            };
+            tags.push(Tag {
+                text,
+                style: th.dim_style(),
+                context: true,
+                written: false,
+                heart: false,
+            });
         }
         let like_pulse = self.like_pulse_color(&it.uri, now);
-        let mut heart_idx = None;
         if !it.like.is_empty() {
-            heart_idx = Some(tags.len());
             let heart_style = like_pulse.map_or_else(
                 || th.err_style(),
                 |c| Style::new().fg(c).add_modifier(Modifier::BOLD),
             );
-            tags.push(("♥".into(), heart_style));
+            tags.push(Tag {
+                text: "♥".into(),
+                style: heart_style,
+                context: false,
+                written: false,
+                heart: true,
+            });
         }
         let key = it.key();
         let fresh = self.is_fresh(&key, now);
@@ -121,18 +143,49 @@ impl FeedApp {
                 .map_or_else(Style::new, |c| Style::new().fg(c)),
         );
         if fresh {
-            tags.push(("new".into(), fresh_style));
+            tags.push(Tag {
+                text: "new".into(),
+                style: fresh_style,
+                context: false,
+                written: false,
+                heart: false,
+            });
         }
         if let Some((text, style)) = self.decision_tag(&it.author.did, th) {
-            tags.push((text.into(), style));
+            tags.push(Tag {
+                text: text.into(),
+                style,
+                context: false,
+                written: false,
+                heart: false,
+            });
         }
-        let tail_plain = tags
-            .iter()
-            .map(|t| t.0.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let who_room =
-            (w - (2 + gw as i64 + 5 + 1 + 1 + width(&tail_plain) as i64)).max(10) as usize;
+        let join_width = |items: &[&Tag]| -> usize {
+            items
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| usize::from(idx > 0) + width(&t.text))
+                .sum()
+        };
+        let all_refs: Vec<&Tag> = tags.iter().collect();
+        let ctx_refs: Vec<&Tag> = tags.iter().filter(|t| t.context).collect();
+        let status_refs: Vec<&Tag> = tags.iter().filter(|t| !t.context).collect();
+        let prefix_w = 2 + gw as i64 + 5 + 1;
+        let all_tail_w = if all_refs.is_empty() {
+            0
+        } else {
+            1 + join_width(&all_refs) as i64
+        };
+        // Split repost/reply context onto a second indented line when keeping it inline would
+        // truncate the author name/handle.
+        let split_ctx = !ctx_refs.is_empty() && prefix_w + width(&who) as i64 + all_tail_w > w;
+        let line1_tags: Vec<&Tag> = if split_ctx { status_refs } else { all_refs };
+        let line1_tail_w = if line1_tags.is_empty() {
+            0
+        } else {
+            1 + join_width(&line1_tags) as i64
+        };
+        let who_room = (w - prefix_w - line1_tail_w).max(10) as usize;
         let who = truncate_width(&who, who_room);
         let (name_part, handle_part) = match who.strip_prefix(&format!("{name} (@")) {
             Some(_) => (who[..name.len()].to_string(), who[name.len()..].to_string()),
@@ -149,6 +202,31 @@ impl FeedApp {
         let age_padded = pad(&age, 5);
         let mut rows = Vec::new();
 
+        let fit_ctx = |ctx: &[&Tag], max_w: usize| -> Vec<(String, Style, bool)> {
+            let mut out = Vec::new();
+            let mut rem = max_w;
+            for (idx, t) in ctx.iter().enumerate() {
+                if idx > 0 {
+                    if rem == 0 {
+                        break;
+                    }
+                    rem -= 1;
+                }
+                if rem == 0 {
+                    break;
+                }
+                let tw = width(&t.text);
+                if tw <= rem {
+                    out.push((t.text.clone(), t.style, t.written));
+                    rem -= tw;
+                } else {
+                    out.push((truncate_width(&t.text, rem), t.style, t.written));
+                    break;
+                }
+            }
+            out
+        };
+
         if i == self.cur {
             let sel = th.sel_style();
             let selected_detail = if th.sel_fg.is_none() && th.sel_bg.is_some() {
@@ -161,22 +239,44 @@ impl FeedApp {
                 span(name_part, sel.add_modifier(Modifier::BOLD)),
                 span(handle_part, selected_detail),
             ];
-            for (j, (text, _)) in tags.iter().enumerate() {
-                let style = if Some(j) == written_idx {
+            for t in &line1_tags {
+                let style = if t.written {
                     selected_detail.add_modifier(Modifier::ITALIC)
-                } else if Some(j) == heart_idx {
+                } else if t.heart {
                     like_pulse.map_or(sel, |c| sel.fg(c).add_modifier(Modifier::BOLD))
                 } else {
                     sel
                 };
                 spans.push(span(" ", sel));
-                spans.push(span(text.clone(), style));
+                spans.push(span(t.text.clone(), style));
             }
             rows.push(Row {
                 line: Line::from(spans),
                 link,
                 selected: true,
             });
+            if split_ctx {
+                let mut ctx_spans = vec![span(format!("  {gutter}{INDENT}"), sel)];
+                for (idx, (text, _, written)) in fit_ctx(&ctx_refs, bw.max(1) as usize)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if idx > 0 {
+                        ctx_spans.push(span(" ", sel));
+                    }
+                    let style = if written {
+                        selected_detail.add_modifier(Modifier::ITALIC)
+                    } else {
+                        selected_detail
+                    };
+                    ctx_spans.push(span(text, style));
+                }
+                rows.push(Row {
+                    line: Line::from(ctx_spans),
+                    link: None,
+                    selected: true,
+                });
+            }
             for l in &body.text {
                 rows.push(Row {
                     line: Line::from(span(format!("  {gutter}{INDENT}{l}"), sel)),
@@ -206,15 +306,33 @@ impl FeedApp {
             header.push(span(" ", Style::new()));
             header.push(span(name_part, th.title()));
             header.push(span(handle_part, heading_plain));
-            for (text, st) in &tags {
+            for t in &line1_tags {
                 header.push(span(" ", Style::new()));
-                header.push(span(text.clone(), *st));
+                header.push(span(t.text.clone(), t.style));
             }
             rows.push(Row {
                 line: Line::from(header),
                 link,
                 selected: false,
             });
+            if split_ctx {
+                let mut ctx_spans = lead.clone();
+                ctx_spans.push(span(INDENT, Style::new()));
+                for (idx, (text, style, _)) in fit_ctx(&ctx_refs, bw.max(1) as usize)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if idx > 0 {
+                        ctx_spans.push(span(" ", Style::new()));
+                    }
+                    ctx_spans.push(span(text, style));
+                }
+                rows.push(Row {
+                    line: Line::from(ctx_spans),
+                    link: None,
+                    selected: false,
+                });
+            }
             let body_style = if no_text { th.dim_style() } else { th.base() };
             for l in &body.text {
                 let mut spans = lead.clone();
@@ -1753,6 +1871,60 @@ mod tests {
         let w70 = max_line_w(&a);
         assert!(w70 <= 60, "w70={w70}");
     }
+
+    #[test]
+    fn long_repost_and_reply_headers_split_without_truncating_author() {
+        let mut it = post(
+            "r_long",
+            "editorialboard.bsky.social",
+            "The Editorial Board",
+            "Goldenberg quote",
+            Cd::minutes(29),
+        );
+        it.by = "hcrichardson.bsky.social".into();
+        it.reposted_at = ago(now(), Cd::minutes(2));
+        it.post.reply = true;
+        it.post.parent_handle = "anotherlonghandle.bsky.social".into();
+        it.like = "at://did:me/app.bsky.feed.like/1".into();
+
+        for w in [80u16, 120] {
+            let mut a = app_with(vec![it.clone()], w, 16);
+            let (rows, _) = draw(&a);
+            assert_eq!(
+                rows[2], "▸ 2m    The Editorial Board (@editorialboard.bsky.social) ♥",
+                "author and status stay untruncated at width {w}"
+            );
+            assert!(
+                rows[3].starts_with(
+                    "        ↻ reposted by @hcrichardson.bsky.social · written 29m ago"
+                ),
+                "context moves to indented line 2 at width {w}: {:?}",
+                rows[3]
+            );
+            assert!(rows[4].starts_with("        Goldenberg quote"));
+
+            // Also check unselected + NO_COLOR and all 6 themes.
+            a.items
+                .insert(0, post("p0", "a.test", "A", "top", Cd::minutes(1)));
+            a.cur = 0;
+            for name in crate::tui::theme::NAMES {
+                for color in [true, false] {
+                    a.theme = Theme::named(name, true, color);
+                    let (rows, _) = draw(&a);
+                    assert!(
+                        rows[5].contains("The Editorial Board (@editorialboard.bsky.social) ♥"),
+                        "{name} color={color} w={w}: {:?}",
+                        rows[5]
+                    );
+                    assert!(
+                        rows[6].contains("↻ reposted by @hcrichardson.bsky.social"),
+                        "{name} color={color} w={w}: {:?}",
+                        rows[6]
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1886,7 +2058,12 @@ mod detail_tests {
             ("Fol. ratio   4.0", "2d ago · reply"),
             ("", "  An older post by the same author"),
             ("Writes about birds. https://alice.example/birds", ""),
-            ("and more words to make the bio wrap around.", "3d ago"),
+            (
+                "and more words to make the bio wrap around.",
+                &"─".repeat(67),
+            ),
+            ("", ""),
+            ("", "3d ago"),
             ("", "  Another"),
         ];
         for (i, (l, rt)) in expected.iter().enumerate() {
@@ -1950,7 +2127,7 @@ mod detail_tests {
 
     #[test]
     fn narrow_terminals_stack_the_panels() {
-        let a = loaded_app(70, 40);
+        let a = loaded_app(70, 42);
         let (r, links) = rows(&a);
         assert_eq!(
             &r[2..5],
@@ -2150,6 +2327,36 @@ mod detail_tests {
             &r[24..29],
             ["  link 2", "  link 3", "  link 4", "  link 5", "▸ link 6"]
         );
+    }
+
+    #[test]
+    fn recent_posts_separates_consecutive_multi_paragraph_posts() {
+        let mut a = loaded_app(120, 36);
+        let p1 = crate::bsky::Post {
+            text: "First paragraph.\n\nSecond paragraph.".into(),
+            created_at: (now().wall - chrono::Duration::days(2)).to_rfc3339(),
+            ..Default::default()
+        };
+        let p2 = crate::bsky::Post {
+            text: "Next post.".into(),
+            created_at: (now().wall - chrono::Duration::days(3)).to_rfc3339(),
+            ..Default::default()
+        };
+        a.posts
+            .insert("did:a".into(), PostsSlot::Loaded(vec![p1, p2]));
+
+        for name in crate::tui::theme::NAMES {
+            for color in [true, false] {
+                a.theme = Theme::named(name, true, color);
+                let (r, _) = rows(&a);
+                let rp = r.iter().position(|l| l.ends_with("Recent posts")).unwrap();
+                let sep_count = r[rp..]
+                    .iter()
+                    .filter(|l| l.contains(&"─".repeat(67)))
+                    .count();
+                assert_eq!(sep_count, 1, "{name} color={color}");
+            }
+        }
     }
 }
 
