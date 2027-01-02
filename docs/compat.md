@@ -132,7 +132,7 @@ durations plus the `Nd` day form (no fractional hours).
 Unlike Go, the TUI asks for alternate scroll mode (`ESC[?1007h`), so the wheel sends `↑`/`↓` where the terminal supports it. The mouse is not captured.
 
 ## Title row
-The TUI says `rsbsky` where Go says `bskyban`, and shows the short build commit at the right edge (`+` for uncommitted changes). State paths and `BSKYBAN_*` variables keep their names.
+The TUI shows `🦀 rsbsky 🦋` where Go shows `bskyban`, and shows the short build commit at the right edge (`+` for uncommitted changes). State paths and `BSKYBAN_*` variables keep their names.
 
 ## Status messages & motion
 Unlike Go, transient status messages (such as `liked`, `no new posts`, and completed decisions) dim after 3 seconds and clear after 4 seconds. Errors, confirmation prompts, pending-save warnings, and in-progress messages never time out. Newly inserted posts highlight and fade over 1 second by default (Go kept this behind `--fancy` at 2 seconds). `--fancy` / `BSKYBAN_FANCY` have been removed and replaced by `--boring` / `BSKYBAN_BORING=1` (and `config.json`'s `boring` key), which disables fancy highlights and animations. Setting `BSKYBAN_MOTION=0` also turns off UI animations: status messages clear after 3 seconds without dimming, and the new-post fade and loading spinner ticks are disabled. A freshly liked post's `♥` also pulses bright for about 300 ms before settling to its normal colour (disabled by `--boring`, `BSKYBAN_MOTION=0`, and `NO_COLOR`).

@@ -83,6 +83,8 @@ fn pad(s: &str, n: usize) -> String {
     format!("{s}{}", " ".repeat(n.saturating_sub(width(s))))
 }
 
+const APP_TITLE: &str = "🦀 rsbsky 🦋";
+
 impl FeedApp {
     /// Computes the list-view header layout for item `i` at width `w`.
     pub(super) fn header_layout(&self, i: usize, w: i64, now: Now) -> HeaderLayout {
@@ -414,7 +416,7 @@ impl FeedApp {
         let th = &self.theme;
         if let Some(b) = &self.follows {
             let spans = vec![
-                span("rsbsky", th.title()),
+                span(APP_TITLE, th.title()),
                 span("   ", Style::new()),
                 span(
                     format!("Accounts followed by @{}", sanitize(&b.actor.handle)),
@@ -424,7 +426,7 @@ impl FeedApp {
             return Line::from(spans);
         }
         if self.tabs.len() == 1 {
-            let mut spans = vec![span(format!("rsbsky {}", self.title), th.title())];
+            let mut spans = vec![span(format!("{APP_TITLE} {}", self.title), th.title())];
             if !self.new_posts.is_empty() {
                 spans.push(span(format!(" (+{} new)", self.new_posts.len()), th.base()));
             }
@@ -433,7 +435,7 @@ impl FeedApp {
             }
             return Line::from(spans);
         }
-        let mut spans = vec![span("rsbsky", th.title())];
+        let mut spans = vec![span(APP_TITLE, th.title())];
         for (i, &t) in self.tabs.iter().enumerate() {
             spans.push(span("   ", Style::new()));
             let label = match t {
@@ -1420,7 +1422,7 @@ mod tests {
         let a = app_with(sample(), 70, 24);
         let (rows, links) = draw(&a);
         let expected = [
-            "rsbsky   Following   Reposts",
+            "🦀  rsbsky 🦋    Following   Reposts",
             "",
             "▸ 1m    Alice (@alice.test)",
             "        first post",
@@ -1560,16 +1562,19 @@ mod tests {
             post("n1", "x.test", "X", "new", Cd::minutes(1)),
             post("n2", "y.test", "Y", "new", Cd::minutes(1)),
         ];
-        assert_eq!(draw(&a).0[0], "rsbsky   Following (+2 new)   Reposts");
+        assert_eq!(
+            draw(&a).0[0],
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts"
+        );
         a.refresh_err = Some("down".into());
         assert_eq!(
             draw(&a).0[0],
-            "rsbsky   Following (+2 new)   Reposts   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts   ⚠ refresh failed"
         );
         a.new_posts.clear();
         assert_eq!(
             draw(&a).0[0],
-            "rsbsky   Following   Reposts   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following   Reposts   ⚠ refresh failed"
         );
     }
 
@@ -2128,7 +2133,7 @@ mod detail_tests {
         let a = loaded_app(120, 30);
         let (r, links) = rows(&a);
         let expected = [
-            ("rsbsky   Following   Reposts (0)", ""),
+            ("🦀  rsbsky 🦋    Following   Reposts (0)", ""),
             ("", ""),
             ("Alice Example  1 of 3", "▸ This post · 1 of 3"),
             ("@alice.test", "┃ 5m ago"),
@@ -2553,7 +2558,7 @@ mod action_tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, a.width, a.height));
         let links = render(&a, &mut buf, now());
         let r = buffer_text(&buf);
-        assert_eq!(r[0], "rsbsky   Accounts followed by @alice.test");
+        assert_eq!(r[0], "🦀  rsbsky 🦋    Accounts followed by @alice.test");
         assert_eq!(r[2], format!("{:<52}Recent posts", "Ex One  1 of 2+"));
         assert_eq!(r[3], "@x1.test");
         assert_eq!(r[4], format!("{:<52}2h ago", "open profile ↗"));
@@ -2640,7 +2645,7 @@ mod action_tests {
             .insert("did:x1".into(), PostsSlot::Loaded(vec![recent]));
         a.follows = Some(browser(vec![p], "c", 0));
         let r = rows(&a);
-        assert_eq!(r[0], "rsbsky   Accounts followed by @alice.test");
+        assert_eq!(r[0], "🦀  rsbsky 🦋    Accounts followed by @alice.test");
         assert_eq!(r[2], "Ex One  1 of 1+");
         let rp = r.iter().position(|l| l == "Recent posts").unwrap();
         assert!(rp > 2 && r[rp - 1].is_empty());
@@ -2825,11 +2830,16 @@ mod tab_and_review_tests {
         let (buf, lines, _) = draw_tb(&a);
         assert_eq!(
             lines[0],
-            "rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts (2)   ⚠ refresh failed"
         );
-        let fol_x = lines[0].find("Following").unwrap() as u16;
-        let rep_x = lines[0].find("Reposts (2)").unwrap() as u16;
-        let warn_x = lines[0].find("⚠ refresh failed").unwrap() as u16;
+        // The snapshot includes one cell for each emoji's trailing padding.
+        let column = |label| {
+            let start = lines[0].find(label).unwrap();
+            lines[0][..start].chars().count() as u16
+        };
+        let fol_x = column("Following");
+        let rep_x = column("Reposts (2)");
+        let warn_x = column("⚠ refresh failed");
         assert!(
             buf[(fol_x, 0)]
                 .style()
@@ -2863,7 +2873,7 @@ mod tab_and_review_tests {
         let (buf, lines, _) = draw_tb(&a);
         assert_eq!(
             lines[0],
-            "rsbsky   Following (+2 new)   Reposts (2)   ⚠ refresh failed"
+            "🦀  rsbsky 🦋    Following (+2 new)   Reposts (2)   ⚠ refresh failed"
         );
         let bar_x = (a.panel_widths().0 + 2) as u16;
         assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
@@ -2889,12 +2899,12 @@ mod tab_and_review_tests {
         a.tab = 1;
         a.loading = true;
         let (_, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts");
         assert_eq!(lines[2], "⣾ loading…");
 
         a.loading = false;
         let (_, lines, links) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts (2)");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts (2)");
         assert_eq!(
             lines[2],
             format!("{:<52}Reposted by @r1.test, @r2.test", "Carol  1 of 2")
@@ -2969,7 +2979,7 @@ mod tab_and_review_tests {
 
         // Loading state
         let (_, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky review");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  review");
         assert_eq!(lines[2], "⣾ loading…");
 
         // Active follower: Recent posts only (no Reposted by / Reposted post)
@@ -2992,7 +3002,7 @@ mod tab_and_review_tests {
             ),
         );
         let (buf, lines, _) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky review");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  review");
         let bar_x = (a.panel_widths().0 + 2) as u16;
         assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
         assert_eq!(lines[2], format!("{:<50}┃ Recent posts", "Fiona  1 of 2"));
@@ -3047,7 +3057,7 @@ mod commit_tests {
             a.height = 10;
             render(&a, &mut buf, Now::current());
             let first = &buffer_text(&buf)[0];
-            assert!(first.starts_with("rsbsky   Following"), "{first}");
+            assert!(first.starts_with("🦀  rsbsky 🦋    Following"), "{first}");
             assert_eq!(first.ends_with("abc1234+"), shown, "width {w}: {first}");
         }
     }
@@ -3124,7 +3134,7 @@ mod compose_and_posts_tests {
         let mut a = feed_app(60, 16);
         a.start_compose(None, None);
         let (buf, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts (0)");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts (0)");
         assert_eq!(lines[2], "New post");
         assert_eq!(lines[4], "What's up?");
         assert!(
@@ -3169,7 +3179,7 @@ mod compose_and_posts_tests {
         a.spin_frame = 1;
         a.in_post = true;
         let (_, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky   Following   Reposts (0)");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋    Following   Reposts (0)");
         assert_eq!(lines[14], "⣽ posting…");
         assert!(!lines.iter().any(|l| l.contains("hidden while composing")));
     }
@@ -3217,7 +3227,7 @@ mod compose_and_posts_tests {
         a.items = vec![item("own1", "did:me", "me.test", "my own post")];
 
         let (_, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky posts");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  posts");
         let hints = a.hint_lines().join(" ");
         for want in ["d delete", "n new post", "R refresh", "? help", "q quit"] {
             assert!(hints.contains(want), "missing {want:?} in {hints}");
@@ -3229,7 +3239,7 @@ mod compose_and_posts_tests {
             item("n1", "did:me", "me.test", "new 1"),
             item("n2", "did:me", "me.test", "new 2"),
         ];
-        assert_eq!(draw_tb(&a).1[0], "rsbsky posts (+2 new)");
+        assert_eq!(draw_tb(&a).1[0], "🦀  rsbsky 🦋  posts (+2 new)");
         a.new_posts.clear();
 
         // Scrollable detail view shows scrollbar instead of [pct%] on single-tab header.
@@ -3247,7 +3257,7 @@ mod compose_and_posts_tests {
             ),
         );
         let (buf, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky posts");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  posts");
         let bar_x = (a.panel_widths().0 + 2) as u16;
         assert_eq!(buf[(bar_x, 2)].symbol(), "┃");
     }
@@ -3290,13 +3300,16 @@ mod compose_and_posts_tests {
             now(),
         );
         let (buf, lines) = draw_tb(&a);
-        assert_eq!(lines[0], "rsbsky posts   ⚠ refresh failed");
+        assert_eq!(lines[0], "🦀  rsbsky 🦋  posts   ⚠ refresh failed");
         let warn_x = lines[0].chars().position(|c| c == '⚠').unwrap() as u16;
         assert_eq!(buf[(warn_x, 0)].style().fg, a.theme.warn);
 
         // Coexists with the (+N new) indicator.
         a.new_posts = vec![item("n1", "did:me", "me.test", "new 1")];
-        assert_eq!(draw_tb(&a).1[0], "rsbsky posts (+1 new)   ⚠ refresh failed");
+        assert_eq!(
+            draw_tb(&a).1[0],
+            "🦀  rsbsky 🦋  posts (+1 new)   ⚠ refresh failed"
+        );
 
         // A subsequent successful background check clears the warning.
         let eff = a.on_msg(Msg::RefreshTick, now());
@@ -3323,7 +3336,7 @@ mod compose_and_posts_tests {
         assert!(a.refresh_err.is_none());
         let header = &draw_tb(&a).1[0];
         assert!(!header.contains("⚠ refresh failed"), "{header}");
-        assert_eq!(header, "rsbsky posts");
+        assert_eq!(header, "🦀  rsbsky 🦋  posts");
     }
 
     #[test]
