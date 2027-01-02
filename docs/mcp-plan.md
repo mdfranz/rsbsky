@@ -1,243 +1,160 @@
-# Implementation Plan: stdio MCP Server (`rmcp`) for `rsbsky`
+# Implementation plan for the rsbsky stdio MCP server
 
-## Goal Description
+Add `rsbsky mcp` to the existing binary using the official Rust SDK
+[`rmcp`](https://crates.io/crates/rmcp). The first release exposes read-only Bluesky tools and the local
+audit log. The first runnable server must export its telemetry through the existing Pydantic Logfire
+Rust SDK integration when configured. Write tools are a follow-up.
 
-Add a **stdio Model Context Protocol (MCP) server** to `rsbsky` using the official Rust SDK [`rmcp`](https://crates.io/crates/rmcp), exposed as a `rsbsky mcp` subcommand. This lets MCP clients (Claude Code, Claude Desktop, OpenCode, etc.) inspect Bluesky timelines, followers, profiles, own posts, and the local audit log, and—when explicitly enabled—execute moderation and posting actions through the same `app` / `store` / `bsky` layers and append-only `audit.jsonl` trail used by the CLI and TUI.
+## Feature and dependency policy
 
-This document is structured so another agent can review it for architecture, safety, and scope before breaking it into GitHub issues following [AGENTS.md](../AGENTS.md).
+- Enable `mcp` and `logfire` by default with `default = ["logfire", "mcp"]`. Keep the features
+  independent so `--no-default-features --features mcp` builds a usable server without export.
+- Add optional `rmcp` and `schemars` dependencies. Select an exact SDK release to verify and record it
+  in `Cargo.lock`. Use `rmcp` with `default-features = false` and enable `server`, `macros`, and
+  `transport-io`. Check that the selected release enables Tokio's `io-std` through `transport-io`, and
+  use the same `schemars` version as the SDK.
+- Run `cargo +1.91.0 build --locked --all-targets` and `cargo audit` against the locked dependency graph.
+  Rust 1.91 is the supported minimum for the complete build, including transitive dependencies. Keep
+  the dependency PR focused on the feature and its required packages.
 
----
+## Startup and session lifecycle
 
-## User Review Required
+The module layout is `main -> cli -> tui, commands, mcp -> app -> store, bsky -> termtext`. Put shared
+application logic in `app` and file operations in `store`. Only `bsky` sends HTTP requests to the PDS.
 
-> [!IMPORTANT]
-> **Feature flag & dependency policy (Decided: Option A)**
-> `mcp` will be a Cargo feature **enabled by default** (`default = ["logfire", "mcp"]`), mirroring `logfire`, so `rsbsky mcp` works out of the box and `--no-default-features` remains lean.
->
-> Per `AGENTS.md`, dependency additions should be isolated cleanly and keep `Cargo.lock` synced (`cargo metadata --locked --format-version 1`). Verify the exact `rmcp` version, MSRV (`>= 1.91`), and `cargo audit` status during Issue A before merging.
+- Declare the feature-gated `mcp` module in `src/lib.rs` and `Cmd::Mcp` in [`src/cli.rs`](../src/cli.rs).
+  Route it to `mcp::run_stdio` before the regular CLI login and terminal setup. Reuse config,
+  credential precedence, and the `BSKYBAN_STATE` and `BSKYBAN_AUDIT` path rules. Resolve credentials on
+  the first PDS tool call. `initialize`, `tools/list`, and `read_audit_log` work without credentials or
+  a reachable PDS.
+- Build the router and handler in `src/mcp/server.rs` and serve it with `rmcp::transport::stdio()`.
+  Advertise the tools capability, the name `rsbsky`, and `RSBSKY_VERSION`. Reserve stdout for
+  newline-delimited JSON-RPC. Send diagnostics to stderr, reserve stdin for protocol input, and skip
+  terminal formatting, TTY checks, and prompts. Treat stdin EOF as normal shutdown.
+- Give the long-lived MCP server a shared session manager in `bsky`. Keep the access and refresh tokens
+  in memory. Share one in-flight login or refresh across concurrent calls, and atomically replace the
+  token pair returned by refresh. Refresh when the PDS reports an expired access token and retry a read
+  once. Return a stable tool error if refresh fails and let a later call retry authentication. A tool
+  deadline covers the complete operation, including login, refresh, and pagination.
+- Reload a snapshot of `state.json` for each tool that depends on saved decisions. This makes changes
+  from other CLI or TUI processes visible on the next call. Release file locks before network waits and
+  keep blocking file operations off async worker threads.
 
-> [!WARNING]
-> **Mutation safety for LLM-driven clients (Decided: read-only by default)**
-> Bluesky actions (`block`, `unblock`, `follow`, `unfollow`, `post`, `delete_post`, `like`, `unlike`) are externally visible writes:
-> - `rsbsky mcp` runs **read-only by default** — write tools are omitted unless `--allow-writes` (or `BSKYBAN_MCP_ALLOW_WRITES=1`) is explicitly passed.
-> - Write tools support `dry_run: bool` (default to confirm in Open Questions below).
-> - Never expose credentials, bearer JWTs, or raw un-sanitized API error bodies in tool responses or telemetry spans.
+## Logfire SDK in the first runnable server
 
-> [!NOTE]
-> **Layering rule from [ARCHITECTURE.md](../ARCHITECTURE.md)**
-> Current layering:
-> ```text
-> main -> cli -> tui, commands -> app -> store, bsky -> termtext
-> ```
-> With MCP added:
-> ```text
-> main -> cli -> tui, commands, mcp -> app -> store, bsky -> termtext
-> ```
-> `src/mcp/` must depend only downward. Only `src/bsky/` makes HTTP requests to the PDS, and `audit.jsonl` remains strictly append-only with `source: "mcp"`.
+- Start the existing Rust SDK through [`src/telemetry.rs`](../src/telemetry.rs) before serving the MCP
+  handshake. Reuse service name and version, `LOGFIRE_TOKEN` opt-in, endpoint and environment settings,
+  the disabled console exporter, and bounded shutdown flushing. Close the command span before flushing
+  on EOF. Logfire configuration errors and an unreachable collector must leave the tools usable and
+  stdout clean.
+- Export the `command` and `mcp.session` spans, an `mcp.tool` span for each recognized tool call, and
+  child `xrpc` spans for PDS operations. Record static command, tool, and operation names, HTTP status,
+  outcome, timing, and counts where useful. Use fixed outcomes for validation and service failures.
+  Track disconnect and shutdown using fixed labels. In the write phase, `dry_run` can be recorded as a
+  boolean.
+- Apply an allowlist to the Logfire SDK's tracing layer for the MCP command, even with verbose
+  `RUST_LOG`. Include only reviewed application spans and events. SDK and HTTP trace events can contain
+  full requests, responses, or URLs. Map PDS error codes to known categories before recording `xrpc`
+  spans and use a fixed fallback for unknown codes. Keep raw arguments, result bodies, account
+  identifiers, post text, cursors, file paths, error messages, passwords, and tokens out of export.
+- Map errors at the MCP boundary to stable tool errors with safe messages, including SDK diagnostics,
+  rejected requests, login and refresh failures, and audit read failures. Audit log results use an
+  explicit field list and omit free-form `detail` and `error` fields from existing rows, since they can
+  contain PDS-supplied content. Document that the remaining audit data is sent to the MCP host when it
+  invokes the tool.
+- Add a test of the compiled binary against a fake PDS and fake OTLP collector in the same PR that
+  introduces `rsbsky mcp`. Assert that the SDK actually exports the expected spans and that both span
+  and log payloads exclude sentinel secrets and user content. Exercise verbose tracing, rejected
+  arguments, a PDS failure with sensitive data in both error fields, EOF flush, and an unreachable
+  collector. Assert zero export without a token and for a build without `logfire`. Compare protocol
+  results with export on and off. Reuse the collector harness in
+  [`scripts/telemetry_check.py`](../scripts/telemetry_check.py) where practical.
 
----
+## Read-only tool contract
 
-## Decided & Open Questions
+Use `serde::Deserialize` and `schemars::JsonSchema` for arguments. Define typed result objects in
+`src/mcp/types.rs` and return them as MCP `structuredContent` with an output schema. Include the
+serialized JSON text representation for clients that use the `content` field. Annotate read tools with
+`readOnlyHint`. Treat post text, bios, and audit content as data from their sources. Apply
+control-character sanitization to display text and keep cursors opaque.
 
-**Decided:**
-- **Feature default:** `mcp` enabled by default (`default = ["logfire", "mcp"]`, Option A).
-- **Read-only by default:** `rsbsky mcp` exposes only read-only tools unless `--allow-writes` is passed.
+| Tool | Parameters and limits | Existing behavior to reuse |
+|---|---|---|
+| `list_followers` | `limit` defaults to 50, max 100. Accept `cursor`, `all`, and `backlog`. The limit is the number examined on one PDS page. | Extract a follower page primitive and reuse `app::is_new_entry` and batched `get_profiles` for decision filtering and enrichment. |
+| `list_repost_candidates` | `pages` defaults to 3, max 5, with 100 timeline items per page. Accept `cursor` and `backlog`. | Reuse `app::merge_repost_candidates_with`. Match the CLI's first-seen ordering and deduplicate within a call. |
+| `get_timeline` | `limit` defaults to 50, max 100. Accept `cursor`. | Use `Client::get_timeline` and return the next cursor. |
+| `get_profile` | `actor` is a handle or DID. `recent_posts` defaults to 5, max 20, with 0 to skip. | Use `Client::get_profile` and `get_recent_posts`. Return the profile with a safe warning if the optional recent-post request fails. |
+| `list_own_posts` | `limit` defaults to 20, max 100. Accept `cursor`. | Use `Client::get_own_posts`. A page containing only reposts can return no items and still have a next cursor. |
+| `read_audit_log` | `limit` defaults to 50, max 100. Accept optional `cursor`, `since`, `action`, and `who`. | Reuse the CLI's action and actor filters. Read complete lines backward from a fixed file position, newest first, with at most 2 MiB scanned per call. Enforce the existing 1 MiB line limit. Return a continuation even when a scan window has no matches. |
 
-**Still open (before creating issues):**
-1. **Startup login behavior:**
-   - **Eager login (recommended for MVP):** `rsbsky mcp` resolves credentials and calls `Client::login` before serving, matching every other authenticated subcommand (fail fast if credentials are bad).
-   - **Lazy login:** Start stdio immediately so `initialize` / `tools/list` / `audit_log` work without credentials, logging in on the first PDS tool call.
-2. **Dry-run default on write tools (when `--allow-writes` is set):** Should write tools default to `dry_run: false` (explicit LLM call = execute) or `dry_run: true` (must pass `dry_run: false` to mutate)?
-3. **Binary shape:** Subcommand `rsbsky mcp` inside the existing binary (recommended — shares config, keyring, `build.rs` version, telemetry, and single install artifact), rather than a separate `rsbsky-mcp` binary.
+- Return `next_cursor` for paged tools when there is more data, including pages that are empty after
+  filtering. The audit cursor identifies a position in the current file, so later appends do not shift
+  it. Reject invalid or stale cursors with a stable tool error. Stop or return a bounded error if the
+  PDS repeats a cursor.
+- Validate sizes and bounds before I/O. Enforce per-call deadlines, a cap on concurrent work, and a
+  response-size budget across tools. Report when the byte budget limits a result and preserve a
+  continuation where the tool supports one. Use checked timestamp arithmetic for `since`. Preserve the
+  CLI's existing argument and output contracts when extracting shared logic.
 
----
+## Write tools after the read-only release
 
-## Architecture Overview
+Expose write routes only when the user launches `rsbsky mcp --allow-writes`. Register a read-only router
+by default and test direct `tools/call` rejection for every write name. The launch flag enables the
+tools for that process. Execution requires both `dry_run: false` and user approval through a trusted
+host interaction that presents the exact action and target or the exact post text. Omitted `dry_run`
+defaults to `true`. Choose and test the host approval mechanism before shipping writes. Hosts without
+that capability can use previews. MCP tool annotations communicate behavior to the host.
 
-```mermaid
-graph TD
-    Client["MCP Client (Claude Code, etc.)"] <-->|"JSON-RPC 2.0 over stdin/stdout"| Transport["rmcp::transport::stdio"]
-    Transport <--> Server["src/mcp/server.rs\nRsbskyMcp (ToolRouter)"]
-    Server --> ReadTools["Read-only tools\nlist_followers, list_repost_candidates,\nget_profile, get_timeline,\nlist_own_posts, read_audit_log"]
-    Server --> WriteTools["Write tools (only with --allow-writes)\nset_decision, post, delete_post,\nlike, unlike, baseline"]
-    ReadTools --> App["Shared state\nArc&lt;Client&gt; + Arc&lt;Mutex&lt;State&gt;&gt; + Audit"]
-    WriteTools --> App
-    App --> PDS[("Bluesky PDS (XRPC)")]
-    App --> StateFile[("state.json (locked atomic writes)")]
-    App --> AuditFile[("audit.jsonl (append-only, source='mcp')")]
-    Server -.->|"tracing / errors only"| Stderr["stderr (never stdout)"]
-```
+| Tool | Shared operation |
+|---|---|
+| `decide_account` | Resolve the actor and apply the existing block, unblock, follow, unfollow, or keep semantics, including no-op behavior and the corresponding state change. |
+| `baseline_followers` | Identify eligible followers and use `State::put_missing` to preserve concurrent decisions. Show the scope in the preview and report the count actually inserted. |
+| `create_post` | Use existing post text validation and publishing logic. Include the exact text in the approval prompt. Reply and quote support can follow. |
+| `delete_post` | Reuse the ownership check currently in `commands::Ctx::post_uri` before calling `Client::delete_post`. |
+| `like_post` and `unlike_post` | Resolve the post and check current viewer state before creating or deleting a like. |
 
-### Critical Stdio Constraints
+- Extract the operation logic into `app` with typed outcomes. Keep CLI input and formatting in
+  `commands`. Preserve post validation, ownership checks, and existing no-op semantics. Reuse
+  `store::State` atomic updates for local decisions. Append events through `Audit` with `source: "mcp"`.
+  A dry-run can perform reads and append a `dryRun: true` audit event. It creates no PDS records and
+  changes no decisions.
+- Serialize each in-process check and mutation by target through the state and audit steps. Retain the
+  `State` file lock for atomic local updates across processes. Account for concurrent CLI or TUI
+  operations through fresh state, conditional local updates where needed, and explicit handling of stale
+  preconditions.
+- Honor cancellation before dispatching a mutation. After dispatch, let in-flight work finish recording
+  the outcome during a bounded shutdown window. Report known PDS success with a local state or audit
+  failure as partial success. Report a timeout or disconnect with an unknown remote outcome as
+  indeterminate. An automatic retry must require proof that the original request did not commit or an
+  operation-level idempotency guarantee. Test a committed write with a lost response, cancellation
+  around dispatch, local persistence failures, and parallel calls to the same target.
+- Audit previews and attempted operations after validation with the action, source, outcome, and safe
+  error detail. Surface audit failures to the caller separately from the action outcome. Keep the audit
+  format compatible with existing readers and append-only.
 
-- **Stdout belongs exclusively to JSON-RPC.** Any accidental `println!`, `eprintln!` mix-up, or console tracing output corrupts the MCP stream.
-- Existing `Telemetry::init()` already disables the Logfire console exporter; verify `rsbsky mcp` never invokes `termtext` OSC 8 links, ratatui, or `crossterm` raw mode.
-- **No stdin prompts.** Unlike `config set`, `rsbsky mcp` must never prompt for passwords or read user IDs from stdin (`-`).
-- **Concurrency safety.** MCP clients can issue parallel tool calls.
-  - `bsky::Client` wraps `reqwest::Client` (already `Clone + Send + Sync`) and immutable post-login fields (`base`, `jwt`, `did`, `handle`). Put it behind `Arc<Client>`.
-  - `store::State` is mutated on disk under `<state_path>.lock` with reload-before-mutate and atomic rename. Wrap in `Arc<tokio::sync::Mutex<State>>` (or `std::sync::Mutex`) so concurrent calls serialize cleanly in-process as well as cross-process.
-  - `store::Audit` is append-only (`O_APPEND`); serialize writes or keep it in the shared server struct.
+## Issue breakdown
 
----
+1. **Issue A — Add the MCP feature and verify its dependencies.** Update `Cargo.toml` and `Cargo.lock`
+   with the selected SDK and schema versions. Verify the locked Rust 1.91 build, feature combinations,
+   and RustSec audit.
+2. **Issue B — Prepare shared session and read operations.** Implement lazy authentication and renewal
+   support in `bsky`, bounded follower and audit reads, and the shared filtering changes in `app` or
+   `store`. Verify that existing CLI and TUI behavior still passes compatibility checks.
+3. **Issue C — Ship the read-only stdio server with Logfire.** Wire the CLI, tool schemas, session
+   lifecycle, and Logfire SDK export in the first runnable revision. Include real subprocess tests with
+   piped stdio, a fake PDS, and a fake OTLP collector. Update [`README.md`](../README.md),
+   [`ARCHITECTURE.md`](../ARCHITECTURE.md), and [`docs/compat.md`](compat.md) with client setup,
+   credential and telemetry behavior, tool limits, and the Rust-only command.
+4. **Issue D — Add approved write tools.** Specify the supported host approval path, extract shared
+   mutation logic, and add the opt-in routes, audit outcomes, and failure coverage. Update the client
+   setup instructions in the same PR.
 
-## Proposed Tool Surface (MVP)
+Follow the one-issue-per-branch workflow in [`AGENTS.md`](../AGENTS.md). Issue C depends on A and B.
+Issue D depends on C and a tested host approval design.
 
-Each tool maps directly onto existing `bsky::Client`, `app`, `store`, and `commands` logic. Input structs derive `serde::Deserialize` + `schemars::JsonSchema`. Outputs return structured JSON (`CallToolResult` with JSON content or `Json<T>`) so LLM clients can parse fields reliably without scraping terminal formatting.
+## Verification
 
-### Read-Only Tools (`read_only_hint = true`)
-
-| Tool | Underlying call | Key parameters | Notes |
-|---|---|---|---|
-| `list_followers` | `App::followers` + `Client::get_profiles` | `since?: i64`, `all?: bool`, `backlog?: bool` | Mirrors `rsbsky list --json` shape plus decision status |
-| `list_repost_candidates` | `App::feed_candidates` | `pages?: u32` (default 3), `backlog?: bool` | Mirrors `rsbsky feed --list --json` |
-| `get_timeline` | `Client::get_timeline` | `limit?: u32` (capped), `cursor?: String` | Returns posts + `next_cursor` |
-| `get_profile` | `Client::get_profile` + optional `get_recent_posts` | `actor: String`, `recent_posts?: u32` (default 5) | Mirrors `rsbsky show` |
-| `list_own_posts` | `Client::get_own_posts` | `limit?: u32` (default 20), `cursor?: String` | Mirrors `rsbsky posts --json` |
-| `read_audit_log` | `store::read_audit` | `since?: String`, `action?: String`, `who?: String`, `limit?: usize` | Local-only; reuses `commands` filtering helpers |
-
-### Write / Decision Tools (`destructive_hint` / enabled only with `--allow-writes`)
-
-| Tool | Underlying call | Key parameters | Audit `source` |
-|---|---|---|---|
-| `decide_account` | `Client::get_profile` + `create_for`/`delete_for` + `State::set`/`delete` | `action: block\|unblock\|follow\|unfollow\|keep`, `actor: String`, `dry_run?: bool` | `"mcp"` |
-| `baseline_followers` | `App::followers` + `State::put_missing` | `dry_run?: bool` | `"mcp"` |
-| `create_post` | `validate_post_text` + `Client::post_with` | `text: String`, `dry_run?: bool` (reply/quote optional follow-up) | `"mcp"` |
-| `delete_post` | `resolve_post` (own-post check) + `Client::delete_post` | `post: String`, `dry_run?: bool` | `"mcp"` |
-| `like_post` / `unlike_post` | `Client::get_post` + `Client::like` / `unlike` | `post: String`, `dry_run?: bool` | `"mcp"` |
-
-> [!TIP]
-> **Avoid duplicating decision logic**
-> As noted in [ARCHITECTURE.md](../ARCHITECTURE.md), `commands::Ctx::act` and `tui::actions` already duplicate decision handling. Rather than creating a third copy in `src/mcp/`, extract minimal shared helpers (e.g., `resolve_post_uri`, `parse_since`, `filter_audit`) into `src/app.rs` or `src/commands.rs` so CLI and MCP stay behaviorally identical.
-
----
-
-## Proposed Changes (Ordered by Dependency)
-
-### Component 1: Cargo Dependencies & Feature Flag
-
-#### [MODIFY] [Cargo.toml](../Cargo.toml)
-- Add optional dependencies `rmcp` (with features `["server", "macros", "transport-io"]`) and `schemars`.
-- Confirm `tokio` features include `io-std` (required by `rmcp::transport::stdio`).
-  ```toml
-  tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "io-std"] }
-  ```
-- Define `[features]`:
-  ```toml
-  default = ["logfire", "mcp"]
-  logfire = ["dep:logfire"]
-  mcp = ["dep:rmcp", "dep:schemars"]
-  ```
-- Run `cargo metadata --locked --format-version 1` and `cargo audit` to verify compatibility with Rust 1.91 / edition 2024 and zero RustSec advisories.
-
-#### [MODIFY] [Cargo.lock](../Cargo.lock)
-- Updated strictly for the new `rmcp` / `schemars` / `io-std` dependencies.
-
----
-
-### Component 2: Shared Helpers & Thread-Safety Prep
-
-#### [MODIFY] [src/app.rs](../src/app.rs)
-- Add small, pure helpers usable by both `commands` and `mcp` (without changing any CLI output or compat behavior):
-  - Post reference resolution helper (currently private `resolve_post` / `post_uri` in `src/commands.rs`) or keep in `commands` and call downward from `mcp` if preferred.
-  - Note: if `mcp` calls `commands` helpers, update the layering diagram accordingly; putting shared non-UI logic in `app` keeps `tui`, `commands`, and `mcp` as pure siblings.
-
-#### [MODIFY] [src/store/audit.rs](../src/store/audit.rs)
-- Update doc comment on `AuditEvent::source` to include `mcp`.
-
-#### [MODIFY] [src/bsky/client.rs](../src/bsky/client.rs)
-- Add `#[derive(Clone)]` if needed, or share via `Arc<Client>` (no field changes required).
-
----
-
-### Component 3: MCP Module
-
-#### [NEW] `src/mcp/mod.rs`
-- Module entrypoint: `pub struct McpOptions { pub allow_writes: bool }` and `pub async fn run_stdio(app: App, opts: McpOptions) -> Result<(), String>`.
-- Builds `RsbskyMcp`, calls `.serve(rmcp::transport::stdio()).await`, waits for shutdown (`waiting().await`), maps errors cleanly to strings without writing to `stdout`.
-
-#### [NEW] `src/mcp/server.rs`
-- Defines `RsbskyMcp` holding:
-  - `client: Arc<Client>`
-  - `state: Arc<tokio::sync::Mutex<State>>`
-  - `audit: Audit`
-  - `allow_writes: bool` (defaults to `false`)
-  - `tool_router: ToolRouter<Self>`
-- Implements `#[tool_router]` with the read-only and (optionally gated) write tools.
-- Implements `#[tool_handler] impl ServerHandler for RsbskyMcp` providing `get_info()` with `server_info.name = "rsbsky"`, `version = env!("RSBSKY_VERSION")`, and concise server instructions.
-- Records a `tracing` span (`mcp.tool`) per tool call containing only `tool` name, `allow_writes`, `outcome`, and `duration` — **never** handles, DIDs, post text, tokens, or error messages (matching [src/telemetry.rs](../src/telemetry.rs) privacy rules).
-
-#### [NEW] `src/mcp/types.rs`
-- `#[derive(Deserialize, JsonSchema)]` parameter structs with field doc comments (which become JSON Schema descriptions for the LLM).
-- `#[derive(Serialize)]` structured output DTOs reusing sanitized text and existing `store::Entry` / `bsky::Profile` / `bsky::Post` fields.
-
-#### [MODIFY] [src/lib.rs](../src/lib.rs)
-- Expose `#[cfg(feature = "mcp")] pub mod mcp;`.
-
----
-
-### Component 4: CLI Wiring
-
-#### [MODIFY] [src/cli.rs](../src/cli.rs)
-- Add `#[cfg(feature = "mcp")] Mcp(McpArgs)` to `Cmd` and `command_name() -> "mcp"`.
-- Add `McpArgs`:
-  ```rust
-  #[derive(Args, Debug, Default)]
-  pub struct McpArgs {
-      /// Enable write/moderation/posting tools (server is read-only by default)
-      #[arg(long)]
-      pub allow_writes: bool,
-  }
-  ```
-- In `run()`, reuse existing config, credential, `BSKYBAN_STATE`, `BSKYBAN_AUDIT`, `State::load`, and `Client::login` resolution (no stdin/TTY check — stdio MCP runs without a TTY).
-- Dispatch `Cmd::Mcp(a)` to `mcp::run_stdio(app, McpOptions { allow_writes: a.allow_writes }).await`.
-- Ensure existing CLI commands, help compatibility for non-MCP commands, and `scripts/compat.py` golden tests remain unaffected.
-
----
-
-### Component 5: Tests & Docs
-
-#### [NEW] `tests/mcp_stdio.rs`
-- Hermetic end-to-end tests using `wiremock` as a fake PDS and spawning the compiled `rsbsky mcp` binary with piped `stdin`/`stdout`/`stderr` (or driving `RsbskyMcp` over `tokio::io::duplex`):
-  - `initialize` handshake returns `serverInfo.name == "rsbsky"`.
-  - `tools/list` returns only read-only tools by default, and includes write tools only when `--allow-writes` is passed.
-  - `list_followers`, `get_profile`, `get_timeline`, `list_repost_candidates`, `read_audit_log` return valid JSON with sanitized text.
-  - Write tool calls respect `dry_run: true` (zero mutating PDS requests, audit event written with `source: "mcp"`, `dryRun: true`).
-  - Write tool calls with `dry_run: false` execute PDS request, update `state.json`, and append to `audit.jsonl` with `source: "mcp"`.
-  - `stdout` contains strictly valid newline-delimited JSON-RPC frames (no stray text or ANSI escapes).
-  - Clean exit when `stdin` closes (EOF).
-
-#### [MODIFY] [ARCHITECTURE.md](../ARCHITECTURE.md), [README.md](../README.md), [docs/compat.md](compat.md)
-- Update module layering diagram and module table.
-- Document `rsbsky mcp`, `--allow-writes`, and sample MCP client config snippet (`claude mcp add` / JSON config).
-- Note `mcp` as a Rust-only extension in `docs/compat.md`.
-
----
-
-## Suggested Issue Breakdown
-
-Once reviewed, this plan splits cleanly into 4–5 small PRs (one issue = one branch per `AGENTS.md`):
-
-1. **Issue A — Add `rmcp` & `schemars` deps + `mcp` feature flag**
-   - Minimal `Cargo.toml` / `Cargo.lock` change (+ `tokio` `io-std`).
-   - Verified with `cargo audit`, `--no-default-features`, and default CI checks.
-2. **Issue B — Extract shared non-UI helpers for `commands` and `mcp`**
-   - Move `resolve_post` / `post_uri`, `parse_since`, and audit filtering helpers to shared location with zero behavior change to CLI compat tests.
-3. **Issue C — Implement read-only `rsbsky mcp` stdio server**
-   - `src/mcp/{mod,server,types}.rs`, `Cmd::Mcp` wiring, `mcp.tool` telemetry spans (privacy-safe), stdio JSON-RPC integration tests.
-4. **Issue D — Add write/moderation MCP tools behind `--allow-writes` with `dry_run` + audit (`source: "mcp"`)**
-   - `decide_account`, `baseline_followers`, `create_post`, `delete_post`, `like_post`, `unlike_post`.
-   - `wiremock` tests verifying request order, `state.json` locking, `audit.jsonl` events, and that write tools are omitted/rejected without `--allow-writes`.
-5. **Issue E — Documentation & client setup guide**
-   - `README.md`, `ARCHITECTURE.md`, `docs/compat.md`, example MCP host configuration.
-
-*(Optional follow-up issues after MVP: reply/quote support in `create_post`, MCP `resources` for `rsbsky://audit` / `rsbsky://state`, or pagination/rate-limit helpers.)*
-
----
-
-## Verification Plan
-
-### Automated Tests
-Mirror CI (`.github/workflows/ci.yml`) locally for each PR:
+Run the repository's CI checks for each implementation PR.
 
 ```bash
 cargo metadata --locked --format-version 1 > /dev/null
@@ -249,19 +166,24 @@ cargo test --locked
 cargo audit
 ```
 
-Plus targeted MCP checks:
+From Issue C onward, run the subprocess tests with and without the Logfire feature.
+
 ```bash
 cargo test --locked --test mcp_stdio
-```
-
-And existing telemetry privacy check (ensures new `mcp.tool` spans never leak handles, DIDs, tokens, or post text):
-```bash
+cargo test --locked --no-default-features --features mcp --test mcp_stdio
 make telemetry-check
 ```
 
-### Manual Verification
-1. Configure `rsbsky mcp` (read-only by default) in an MCP client (e.g. Claude Code or MCP Inspector) with a test account or fake PDS.
-2. Confirm `initialize` and `tools/list` succeed cleanly with zero stdout corruption, and that no write tools are listed by default.
-3. Exercise read tools (`get_profile`, `get_timeline`, `list_followers`, `read_audit_log`).
-4. Re-run with `rsbsky mcp --allow-writes`, exercise a write tool with `dry_run: true`, and inspect `audit.jsonl` for `source: "mcp"` and `dryRun: true`.
-5. Confirm closing stdin exits the process promptly with status `0`.
+- Start the read-only binary without credentials and verify the handshake, tool list, and local audit
+  tool. Check that PDS tools return a safe credential error. With a fake PDS, verify lazy login, a
+  shared refresh across parallel calls, successful reads after expiry, and bounded errors on refresh
+  failure.
+- Verify all six read schemas, argument bounds, forward pagination through empty or filtered pages,
+  bounded audit reads, and decision changes made by a separate process. Assert valid JSON-RPC frames and
+  bounded exit after stdin closes, including with telemetry enabled.
+- In Issue D, exercise direct write calls against the read-only server, missing and rejected approvals,
+  previews with no PDS writes or decision changes, ownership checks, successful writes, and the failure
+  and cancellation cases above. Check state for tools that change decisions and the audit outcomes for
+  every attempted operation.
+- Smoke-test the documented client setup with a fake PDS in an MCP host such as Claude Code or MCP
+  Inspector.
