@@ -212,6 +212,10 @@ impl Theme {
     pub fn dim_style(&self) -> Style {
         Self::fg(self.dim)
     }
+    /// Attachments and link cards: italic keeps them apart from prose without colour too.
+    pub fn attach_style(&self) -> Style {
+        self.dim_style().add_modifier(Modifier::ITALIC)
+    }
     pub fn warn_style(&self) -> Style {
         Self::fg(self.warn)
     }
