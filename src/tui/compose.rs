@@ -564,7 +564,7 @@ impl FeedApp {
         }
         self.list_top = self.list_top.min(self.cur);
         self.scroll = 0;
-        self.ensure_visible();
+        self.ensure_visible(now);
         self.set_status("deleted post", now);
         let mut effects = vec![Effect::Audit(Box::new(ev))];
         if self.quitting {

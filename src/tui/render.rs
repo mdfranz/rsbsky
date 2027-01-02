@@ -53,6 +53,28 @@ struct Row {
     selected: bool,
 }
 
+pub(super) struct HeaderTag {
+    text: String,
+    style: Style,
+    context: bool,
+    written: bool,
+    heart: bool,
+}
+
+pub(super) struct HeaderLayout {
+    pub age: String,
+    pub gw: usize,
+    pub gutter: &'static str,
+    pub name_part: String,
+    pub handle_part: String,
+    pub line1_tags: Vec<HeaderTag>,
+    pub ctx_tags: Vec<HeaderTag>,
+    pub split_ctx: bool,
+    pub like_pulse: Option<ratatui::style::Color>,
+    pub fresh: bool,
+    pub fresh_style: Style,
+}
+
 fn span(text: impl Into<String>, style: Style) -> Span<'static> {
     Span::styled(text.into(), style)
 }
@@ -62,8 +84,8 @@ fn pad(s: &str, n: usize) -> String {
 }
 
 impl FeedApp {
-    /// Renders timeline item `i` at width `w`: header, text, quote, blank separator.
-    fn item_rows(&self, i: usize, w: i64, now: Now) -> Vec<Row> {
+    /// Computes the list-view header layout for item `i` at width `w`.
+    pub(super) fn header_layout(&self, i: usize, w: i64, now: Now) -> HeaderLayout {
         let th = &self.theme;
         let it = &self.items[i];
         let mut age = age_of(&it.post.created_at, now);
@@ -81,16 +103,9 @@ impl FeedApp {
         let who = format!("{} (@{})", name, it.author.handle);
 
         let heading_plain = th.heading_style().remove_modifier(Modifier::BOLD);
-        struct Tag {
-            text: String,
-            style: Style,
-            context: bool,
-            written: bool,
-            heart: bool,
-        }
-        let mut tags: Vec<Tag> = Vec::new();
+        let mut tags: Vec<HeaderTag> = Vec::new();
         if !it.by.is_empty() {
-            tags.push(Tag {
+            tags.push(HeaderTag {
                 text: format!("↻ reposted by @{}", it.by),
                 style: th.accent_style(),
                 context: true,
@@ -99,7 +114,7 @@ impl FeedApp {
             });
             let posted = age_of(&it.post.created_at, now);
             if !it.reposted_at.is_empty() && posted != age {
-                tags.push(Tag {
+                tags.push(HeaderTag {
                     text: format!("· written {posted} ago"),
                     style: heading_plain.add_modifier(Modifier::ITALIC),
                     context: true,
@@ -114,7 +129,7 @@ impl FeedApp {
             } else {
                 format!("↳ replying to @{}", it.post.parent_handle)
             };
-            tags.push(Tag {
+            tags.push(HeaderTag {
                 text,
                 style: th.dim_style(),
                 context: true,
@@ -128,7 +143,7 @@ impl FeedApp {
                 || th.err_style(),
                 |c| Style::new().fg(c).add_modifier(Modifier::BOLD),
             );
-            tags.push(Tag {
+            tags.push(HeaderTag {
                 text: "♥".into(),
                 style: heart_style,
                 context: false,
@@ -143,7 +158,7 @@ impl FeedApp {
                 .map_or_else(Style::new, |c| Style::new().fg(c)),
         );
         if fresh {
-            tags.push(Tag {
+            tags.push(HeaderTag {
                 text: "new".into(),
                 style: fresh_style,
                 context: false,
@@ -152,7 +167,7 @@ impl FeedApp {
             });
         }
         if let Some((text, style)) = self.decision_tag(&it.author.did, th) {
-            tags.push(Tag {
+            tags.push(HeaderTag {
                 text: text.into(),
                 style,
                 context: false,
@@ -160,16 +175,16 @@ impl FeedApp {
                 heart: false,
             });
         }
-        let join_width = |items: &[&Tag]| -> usize {
+        let join_width = |items: &[&HeaderTag]| -> usize {
             items
                 .iter()
                 .enumerate()
                 .map(|(idx, t)| usize::from(idx > 0) + width(&t.text))
                 .sum()
         };
-        let all_refs: Vec<&Tag> = tags.iter().collect();
-        let ctx_refs: Vec<&Tag> = tags.iter().filter(|t| t.context).collect();
-        let status_refs: Vec<&Tag> = tags.iter().filter(|t| !t.context).collect();
+        let has_ctx = tags.iter().any(|t| t.context);
+        let all_refs: Vec<&HeaderTag> = tags.iter().collect();
+        let status_refs: Vec<&HeaderTag> = tags.iter().filter(|t| !t.context).collect();
         let prefix_w = 2 + gw as i64 + 5 + 1;
         let all_tail_w = if all_refs.is_empty() {
             0
@@ -178,12 +193,15 @@ impl FeedApp {
         };
         // Split repost/reply context onto a second indented line when keeping it inline would
         // truncate the author name/handle.
-        let split_ctx = !ctx_refs.is_empty() && prefix_w + width(&who) as i64 + all_tail_w > w;
-        let line1_tags: Vec<&Tag> = if split_ctx { status_refs } else { all_refs };
-        let line1_tail_w = if line1_tags.is_empty() {
-            0
+        let split_ctx = has_ctx && prefix_w + width(&who) as i64 + all_tail_w > w;
+        let line1_tail_w = if split_ctx {
+            if status_refs.is_empty() {
+                0
+            } else {
+                1 + join_width(&status_refs) as i64
+            }
         } else {
-            1 + join_width(&line1_tags) as i64
+            all_tail_w
         };
         let who_room = (w - prefix_w - line1_tail_w).max(10) as usize;
         let who = truncate_width(&who, who_room);
@@ -192,17 +210,47 @@ impl FeedApp {
             None => (who.clone(), String::new()),
         };
 
-        let bw = FeedApp::list_body_width(w, gw);
+        let (line1_tags, ctx_tags) = if split_ctx {
+            tags.into_iter().partition(|t| !t.context)
+        } else {
+            (tags, Vec::new())
+        };
+
+        HeaderLayout {
+            age,
+            gw,
+            gutter,
+            name_part,
+            handle_part,
+            line1_tags,
+            ctx_tags,
+            split_ctx,
+            like_pulse,
+            fresh,
+            fresh_style,
+        }
+    }
+
+    /// Renders timeline item `i` at width `w`: header, text, quote, blank separator.
+    fn item_rows(&self, i: usize, w: i64, now: Now) -> Vec<Row> {
+        let th = &self.theme;
+        let it = &self.items[i];
+        let hdr = self.header_layout(i, w, now);
+        let heading_plain = th.heading_style().remove_modifier(Modifier::BOLD);
+
+        let bw = FeedApp::list_body_width(w, hdr.gw);
+        let meta_w = (w - 2 - hdr.gw as i64 - INDENT.len() as i64).max(1) as usize;
         let mut body = self.body_lines(it, bw);
         let no_text = body.text.is_empty() && body.quote.is_empty();
         if no_text {
             body.text = vec!["(no text)".into()];
         }
-        let link = (!it.uri.is_empty()).then(|| (2 + gw as u16, width(&age) as u16, post_link(it)));
-        let age_padded = pad(&age, 5);
+        let link = (!it.uri.is_empty())
+            .then(|| (2 + hdr.gw as u16, width(&hdr.age) as u16, post_link(it)));
+        let age_padded = pad(&hdr.age, 5);
         let mut rows = Vec::new();
 
-        let fit_ctx = |ctx: &[&Tag], max_w: usize| -> Vec<(String, Style, bool)> {
+        let fit_ctx = |ctx: &[HeaderTag], max_w: usize| -> Vec<(String, Style, bool)> {
             let mut out = Vec::new();
             let mut rem = max_w;
             for (idx, t) in ctx.iter().enumerate() {
@@ -235,15 +283,16 @@ impl FeedApp {
                 sel
             };
             let mut spans = vec![
-                span(format!("▸ {gutter}{age_padded} "), sel),
-                span(name_part, sel.add_modifier(Modifier::BOLD)),
-                span(handle_part, selected_detail),
+                span(format!("▸ {}{age_padded} ", hdr.gutter), sel),
+                span(hdr.name_part, sel.add_modifier(Modifier::BOLD)),
+                span(hdr.handle_part, selected_detail),
             ];
-            for t in &line1_tags {
+            for t in &hdr.line1_tags {
                 let style = if t.written {
                     selected_detail.add_modifier(Modifier::ITALIC)
                 } else if t.heart {
-                    like_pulse.map_or(sel, |c| sel.fg(c).add_modifier(Modifier::BOLD))
+                    hdr.like_pulse
+                        .map_or(sel, |c| sel.fg(c).add_modifier(Modifier::BOLD))
                 } else {
                     sel
                 };
@@ -255,11 +304,10 @@ impl FeedApp {
                 link,
                 selected: true,
             });
-            if split_ctx {
-                let mut ctx_spans = vec![span(format!("  {gutter}{INDENT}"), sel)];
-                for (idx, (text, _, written)) in fit_ctx(&ctx_refs, bw.max(1) as usize)
-                    .into_iter()
-                    .enumerate()
+            if hdr.split_ctx {
+                let mut ctx_spans = vec![span(format!("  {}{INDENT}", hdr.gutter), sel)];
+                for (idx, (text, _, written)) in
+                    fit_ctx(&hdr.ctx_tags, meta_w).into_iter().enumerate()
                 {
                     if idx > 0 {
                         ctx_spans.push(span(" ", sel));
@@ -279,34 +327,34 @@ impl FeedApp {
             }
             for l in &body.text {
                 rows.push(Row {
-                    line: Line::from(span(format!("  {gutter}{INDENT}{l}"), sel)),
+                    line: Line::from(span(format!("  {}{INDENT}{l}", hdr.gutter), sel)),
                     link: None,
                     selected: true,
                 });
             }
             for l in &body.quote {
                 rows.push(Row {
-                    line: Line::from(span(format!("  {gutter}{INDENT}▎ {l}"), sel)),
+                    line: Line::from(span(format!("  {}{INDENT}▎ {l}", hdr.gutter), sel)),
                     link: None,
                     selected: true,
                 });
             }
         } else {
             let mut lead = vec![
-                if fresh {
-                    span("┃", fresh_style)
+                if hdr.fresh {
+                    span("┃", hdr.fresh_style)
                 } else {
                     span(" ", Style::new())
                 },
                 span(" ", Style::new()),
             ];
-            lead.push(span(gutter, Style::new()));
+            lead.push(span(hdr.gutter, Style::new()));
             let mut header = lead.clone();
             header.push(span(age_padded, th.dim_style()));
             header.push(span(" ", Style::new()));
-            header.push(span(name_part, th.title()));
-            header.push(span(handle_part, heading_plain));
-            for t in &line1_tags {
+            header.push(span(hdr.name_part, th.title()));
+            header.push(span(hdr.handle_part, heading_plain));
+            for t in &hdr.line1_tags {
                 header.push(span(" ", Style::new()));
                 header.push(span(t.text.clone(), t.style));
             }
@@ -315,12 +363,11 @@ impl FeedApp {
                 link,
                 selected: false,
             });
-            if split_ctx {
+            if hdr.split_ctx {
                 let mut ctx_spans = lead.clone();
                 ctx_spans.push(span(INDENT, Style::new()));
-                for (idx, (text, style, _)) in fit_ctx(&ctx_refs, bw.max(1) as usize)
-                    .into_iter()
-                    .enumerate()
+                for (idx, (text, style, _)) in
+                    fit_ctx(&hdr.ctx_tags, meta_w).into_iter().enumerate()
                 {
                     if idx > 0 {
                         ctx_spans.push(span(" ", Style::new()));
@@ -1686,7 +1733,7 @@ mod tests {
             .collect();
         let mut a = app_with(items, 60, 20);
         a.cur = 12;
-        a.ensure_visible();
+        a.ensure_visible(now());
         let (rows, links) = draw(&a);
         assert!(a.list_top > 0);
         let selected = rows
@@ -1730,8 +1777,8 @@ mod tests {
             let a = app_with(make_items(), term_w, 30);
             let (rows, links) = draw(&a);
             assert_eq!(links.len(), 3, "term_w={term_w}");
-            let h0 = a.item_height(0, a.list_width());
-            let h1 = a.item_height(1, a.list_width());
+            let h0 = a.item_height(0, a.list_width(), now());
+            let h1 = a.item_height(1, a.list_width(), now());
             let y0 = 2usize;
             let y1 = y0 + h0;
             let y2 = y1 + h1;
@@ -1924,6 +1971,51 @@ mod tests {
                 }
             }
         }
+
+        // At 120 cols the metadata row uses the full remaining terminal width (112 cols), not
+        // the 90-col body wrap cap.
+        let a120 = app_with(vec![it.clone()], 120, 12);
+        let (rows120, _) = draw(&a120);
+        assert_eq!(
+            rows120[3],
+            "        ↻ reposted by @hcrichardson.bsky.social · written 29m ago ↳ replying to @anotherlonghandle.bsky.social"
+        );
+    }
+
+    #[test]
+    fn ensure_visible_counts_split_header_row_at_bottom_of_viewport() {
+        let mut split_it = post(
+            "r_split",
+            "editorialboard.bsky.social",
+            "The Editorial Board",
+            "body line",
+            Cd::minutes(29),
+        );
+        split_it.by = "hcrichardson.bsky.social".into();
+        split_it.reposted_at = ago(now(), Cd::minutes(2));
+        // 3 normal items (3 rows each = 9 rows) + 1 split-header item (4 rows) = 13 rows.
+        // At h = 16, content_rows = 12: without counting the split row, all 4 appear to fit
+        // (12 <= 12) and the 4th item gets dropped by the draw loop.
+        let items = vec![
+            post("p0", "a.test", "A", "one", Cd::minutes(1)),
+            post("p1", "b.test", "B", "two", Cd::minutes(2)),
+            post("p2", "c.test", "C", "three", Cd::minutes(3)),
+            split_it,
+        ];
+        let mut a = app_with(items, 80, 16);
+        a.cur = 3;
+        a.ensure_visible(now());
+        assert_eq!(a.list_top, 1);
+        let (rows, _) = draw(&a);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("▸ 2m    The Editorial Board (@editorialboard.bsky.social)")),
+            "selected split-header item must be rendered: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("body line")),
+            "selected item body must be rendered: {rows:?}"
+        );
     }
 }
 
