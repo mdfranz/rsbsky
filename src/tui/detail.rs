@@ -99,7 +99,7 @@ impl FeedApp {
         let indent = "  ";
         for l in wrap_linked(text, w - indent.len() as i64 - prefix.len() as i64) {
             let mut line = PLine::text(format!("{indent}{prefix}"), Style::new());
-            line.push_wrapped(&l, style.unwrap_or_default());
+            line.push_wrapped(&l, style.unwrap_or_else(|| self.theme.base()));
             out.push(line);
         }
     }
@@ -156,7 +156,7 @@ impl FeedApp {
             }
         }
         if lines.len() == 1 {
-            lines.push(PLine::text("  (no text)", Style::new()));
+            lines.push(PLine::text("  (no text)", dim));
         }
         lines.push(PLine::blank());
         lines

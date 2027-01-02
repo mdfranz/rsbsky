@@ -144,7 +144,8 @@ impl FeedApp {
 
         let bw = w - 2 - INDENT.len() as i64 - gw as i64;
         let mut body = self.body_lines(it, bw);
-        if body.text.is_empty() && body.quote.is_empty() {
+        let no_text = body.text.is_empty() && body.quote.is_empty();
+        if no_text {
             body.text = vec!["(no text)".into()];
         }
         let link = (!it.uri.is_empty()).then(|| (2 + gw as u16, width(&age) as u16, post_link(it)));
@@ -217,9 +218,10 @@ impl FeedApp {
                 link,
                 selected: false,
             });
+            let body_style = if no_text { th.dim_style() } else { th.base() };
             for l in &body.text {
                 let mut spans = lead.clone();
-                spans.push(span(format!("{INDENT}{l}"), th.dim_style()));
+                spans.push(span(format!("{INDENT}{l}"), body_style));
                 rows.push(Row {
                     line: Line::from(spans),
                     link: None,
@@ -3321,5 +3323,99 @@ mod scrollbar_and_help_tests {
         let (_, lines, _) = draw_buf(&f);
         let joined = lines.join("\n");
         assert!(joined.contains("Follows browser") && joined.contains("open profile"));
+    }
+
+    #[test]
+    fn post_body_uses_normal_foreground_contrast_while_metadata_stays_dim() {
+        use ratatui::style::Color;
+        for w in [80u16, 120u16] {
+            for name in NAMES {
+                for color in [true, false] {
+                    // Unselected list-view post body uses base foreground; age, quote, and (no text) stay dim.
+                    let mut a = detail_app(w, 24, 1);
+                    a.in_post = false;
+                    let mut second = a.items[0].clone();
+                    second.uri = "at://did:b/post/2".into();
+                    second.author = prof("did:b", "bob.test", "Bob");
+                    second.post.text = "second post text".into();
+                    second.post.quote = "quoted line".into();
+                    second.post.created_at = (now().wall - Cd::minutes(2)).to_rfc3339();
+                    let mut third = a.items[0].clone();
+                    third.uri = "at://did:c/post/3".into();
+                    third.author = prof("did:c", "carol.test", "Carol");
+                    third.post.text = String::new();
+                    third.post.quote = String::new();
+                    a.items.push(second);
+                    a.items.push(third);
+                    a.theme = Theme::named(name, true, color);
+                    let (buf, lines, _) = draw_buf(&a);
+
+                    let expected_base = a.theme.text.or(Some(Color::Reset));
+                    let expected_dim = a.theme.dim.or(Some(Color::Reset));
+
+                    let body_y = lines
+                        .iter()
+                        .position(|l| l.contains("second post text"))
+                        .unwrap() as u16;
+                    let body_x = lines[body_y as usize].find("second").unwrap() as u16;
+                    assert_eq!(
+                        buf[(body_x, body_y)].style().fg,
+                        expected_base,
+                        "list body fg width={w} theme={name} color={color}"
+                    );
+
+                    let age_y = lines.iter().position(|l| l.contains("bob.test")).unwrap() as u16;
+                    let age_x = lines[age_y as usize].find("2m").unwrap() as u16;
+                    assert_eq!(
+                        buf[(age_x, age_y)].style().fg,
+                        expected_dim,
+                        "list age fg width={w} theme={name} color={color}"
+                    );
+
+                    let quote_y = lines
+                        .iter()
+                        .position(|l| l.contains("quoted line"))
+                        .unwrap() as u16;
+                    let quote_x = lines[quote_y as usize].find("quoted").unwrap() as u16;
+                    assert_eq!(
+                        buf[(quote_x, quote_y)].style().fg,
+                        expected_dim,
+                        "list quote fg width={w} theme={name} color={color}"
+                    );
+
+                    let empty_y =
+                        lines.iter().position(|l| l.contains("(no text)")).unwrap() as u16;
+                    let empty_x = lines[empty_y as usize].find("(no text)").unwrap() as u16;
+                    assert_eq!(
+                        buf[(empty_x, empty_y)].style().fg,
+                        expected_dim,
+                        "list (no text) fg width={w} theme={name} color={color}"
+                    );
+
+                    // Detail view Recent posts body uses base foreground; post header stays dim.
+                    let mut d = detail_app(w, 50, 3);
+                    d.theme = Theme::named(name, true, color);
+                    let (buf, lines, _) = draw_buf(&d);
+                    let rp_body_y = lines
+                        .iter()
+                        .position(|l| l.contains("post 0 with a long URL"))
+                        .unwrap() as u16;
+                    let rp_body_x = lines[rp_body_y as usize].find("post 0").unwrap() as u16;
+                    assert_eq!(
+                        buf[(rp_body_x, rp_body_y)].style().fg,
+                        expected_base,
+                        "recent post body fg width={w} theme={name} color={color}"
+                    );
+
+                    let rp_head_y = rp_body_y - 1;
+                    let rp_head_x = lines[rp_head_y as usize].find("ago").unwrap() as u16;
+                    assert_eq!(
+                        buf[(rp_head_x, rp_head_y)].style().fg,
+                        expected_dim,
+                        "recent post header fg width={w} theme={name} color={color}"
+                    );
+                }
+            }
+        }
     }
 }
